@@ -1,0 +1,318 @@
+/// Two devices in one process with a made-up clock and network.
+namespace wireguard
+
+struct Letter { to: std.sys.SocketAddr, from: std.sys.SocketAddr, bytes: Vec<u8> }
+
+struct Lab {
+    now: u64 = 1_000_000_000_000,
+    ends: Vec<Device> = [],
+    homes: Vec<std.sys.SocketAddr> = [],
+    /// Decrypted packets per device.
+    got: Vec<Vec<Vec<u8>>> = [[], []],
+    /// Everything ever sent.
+    log: Vec<Letter> = [],
+    lose: bool = false,
+}
+
+priv fn key(n: u8) -> [u8; 32] { private_key([n; 32]) }
+
+/// Device 0 is 10.0.0.1 and knows where device 1, 10.0.0.2, is.
+priv fn lab(psk0: u8, psk1: u8, keepalive: u64, busy_after: u64) -> Lab fails { Refused, Malformed } {
+    let l = Lab {}
+    for i: u64 in 0..2 {
+        let me = i.to_u8() + 1
+        let d = Device.new(DeviceConfig { private_key: key(me), busy_after }, [me + 100; 32], l.now, 1_700_000_000 * SECOND)
+        let home = std.sys.SocketAddr.localhost(5000 + me.to_u16())
+        let id = d.add_peer(PeerConfig {
+            public_key: public_key(key(3 - me)), preshared_key: [if i == 0 { psk0 } else { psk1 }; 32],
+            endpoint: if i == 0 { .Some(std.sys.SocketAddr.localhost(5002)) } else { .None },
+            allowed_ips: [Cidr.parse("10.0.0.${3 - me}/32")?], keepalive: if i == 0 { keepalive } else { 0 },
+        }, l.now)?
+        assert id == 0
+        l.ends.push(d)
+        l.homes.push(home)
+    }
+    l
+}
+
+priv fn packet(src: u8, dst: u8, body: u64) -> Vec<u8> {
+    let p = Vec.filled<u8>(20 + body, 7)
+    p[0] = 0x45
+    std.bytes.store_u16_be_slice(mut p, 2, (20 + body).to_u16())
+    let ends: [u8; 8] = [10, 0, 0, src, 10, 0, 0, dst]
+    for i in 0u64..8 { p[12 + i] = ends[i] }
+    p
+}
+
+/// Delivers everything until both sides are quiet.
+priv fn Lab.settle(mut l: Lab) {
+    loop {
+        let moved = false
+        for i: u64 in 0..2 {
+            while l.ends[i].poll() is .Some(a) {
+                match move a {
+                    .Packet { bytes, .. } => l.got[i].push(bytes)
+                    .Send { to, bytes } => {
+                        moved = true
+                        let from = l.homes[i]
+                        if !l.lose { for j: u64 in 0..2 { if l.homes[j] == to { l.ends[j].datagram(from, bytes, l.now) } } }
+                        l.log.push(Letter { to, from, bytes })
+                    }
+                }
+            }
+        }
+        if !moved { return }
+    }
+}
+
+/// Lets time pass, running timers when they are due.
+priv fn Lab.pass(mut l: Lab, ns: u64) {
+    let end = l.now + ns
+    l.settle()
+    loop {
+        let at = std.num.min(l.ends[0].wake_at(), l.ends[1].wake_at())
+        if at > end { break }
+        l.now = std.num.max(l.now, at)
+        for i: u64 in 0..2 { l.ends[i].wake(l.now) }
+        l.settle()
+    }
+    l.now = end
+}
+
+priv fn Lab.kinds(l: Lab, from: u64) -> str {
+    let out = ""
+    for i in from..l.log.len() { out.push("${l.log[i].bytes[0]}") }
+    out
+}
+
+test "handshake and packets both ways" {
+    let l = lab(9, 9, 0, 100)?
+    for n: u64 in 0..5 { assert l.ends[0].send(packet(1, 2, n * 100), l.now) }
+    l.settle()
+    assert l.got[1].len() == 5
+    for n: u64 in 0..5 { assert l.got[1][n] == packet(1, 2, n * 100) }
+    // The responder learned the endpoint and answers.
+    assert l.ends[1].send(packet(2, 1, 1300), l.now)
+    l.settle()
+    assert l.got[0].len() == 1 && l.got[0][0] == packet(2, 1, 1300)
+    assert l.kinds(0) == "12444444"
+    for i: u64 in 0..2 {
+        let .Some(s) = l.ends[i].stats(0) else { fail Refused {} }
+        assert s.handshakes == 1 && s.endpoint == .Some(l.homes[1 - i]) && l.ends[i].refused() == 0
+    }
+}
+
+test "a different preshared key gives no session" {
+    let l = lab(9, 8, 0, 100)?
+    assert l.ends[0].send(packet(1, 2, 10), l.now)
+    l.settle()
+    assert l.got[1].is_empty() && l.ends[0].refused() == 1
+}
+
+test "routes decide what goes out and what comes in" {
+    let l = lab(0, 0, 0, 100)?
+    assert !l.ends[0].send(packet(1, 3, 10), l.now)
+    assert !l.ends[0].send([1u8, 2, 3], l.now)
+    // The length field has to be right.
+    let long = packet(1, 2, 10)
+    long.push(0)
+    assert !l.ends[0].send(long, l.now)
+    // A forged source is dropped by the receiver.
+    assert l.ends[0].send(packet(77, 2, 10), l.now)
+    l.settle()
+    assert l.got[1].is_empty() && l.ends[1].refused() == 1
+}
+
+test "repeated, damaged and shortened messages change nothing" {
+    let l = lab(0, 0, 0, 100000)?
+    assert l.ends[0].send(packet(1, 2, 50), l.now)
+    l.settle()
+    assert l.ends[1].send(packet(2, 1, 50), l.now)
+    l.settle()
+    let log = std.mem.replace<Vec<Letter>>(mut l.log, [])
+    let bad = 0u64
+    for x in log {
+        let who: u64 = if x.to == l.homes[0] { 0 } else { 1 }
+        let tries: Vec<Vec<u8>> = [x.bytes.clone()]
+        for at in 0..x.bytes.len() {
+            for bit in 0u8..8 {
+                let y = x.bytes.clone()
+                y[at] = y[at] ^ (1u8 << bit)
+                // mac2 without a cookie request is not looked at, as in other implementations.
+                if (y[0] == 1 && at >= 132) || (y[0] == 2 && at >= 76) { continue }
+                tries.push(y)
+            }
+            tries.push(std.slice.to_vec(x.bytes[0..at]))
+        }
+        for y in tries {
+            bad += 1
+            l.ends[who].datagram(x.from, y, l.now)
+        }
+    }
+    l.settle()
+    assert l.log.is_empty()
+    assert l.got[0].len() == 1 && l.got[1].len() == 1
+    assert l.ends[0].refused() + l.ends[1].refused() == bad
+    assert l.ends[0].send(packet(1, 2, 60), l.now)
+    l.settle()
+    assert l.got[1].len() == 2
+}
+
+test "messages out of order arrive once each" {
+    let l = lab(0, 0, 0, 100)?
+    assert l.ends[0].send(packet(1, 2, 0), l.now)
+    l.settle()
+    let held: Vec<Vec<u8>> = []
+    for n: u64 in 1..200 {
+        assert l.ends[0].send(packet(1, 2, n), l.now)
+        while l.ends[0].poll() is .Some(a) { if a is .Send { bytes, .. } { held.push(bytes) } }
+    }
+    for i in 0..held.len() { l.ends[1].datagram(l.homes[0], held[held.len() - 1 - i], l.now) }
+    for h in held { l.ends[1].datagram(l.homes[0], h, l.now) }
+    l.settle()
+    assert l.got[1].len() == 200 && l.ends[1].refused() == 199
+}
+
+test "the initiator renews keys after two minutes without losing packets" {
+    let l = lab(0, 0, 0, 100)?
+    let sent = 0u64
+    // Ten minutes, a packet a second each way.
+    for _ in 0u64..600 {
+        assert l.ends[0].send(packet(1, 2, 30), l.now)
+        l.settle()
+        assert l.ends[1].send(packet(2, 1, 30), l.now)
+        sent += 1
+        l.pass(SECOND)
+    }
+    assert l.got[0].len() == sent && l.got[1].len() == sent
+    let .Some(s) = l.ends[0].stats(0) else { fail Refused {} }
+    assert s.handshakes == 5
+    assert l.ends[0].refused() == 0 && l.ends[1].refused() == 0
+    // At most three sessions are kept.
+    assert l.ends[0].sessions.len() <= 3 && l.ends[1].sessions.len() <= 3
+}
+
+test "an answer is acknowledged by one keepalive and then there is silence" {
+    let l = lab(0, 0, 0, 100)?
+    assert l.ends[0].send(packet(1, 2, 30), l.now)
+    l.settle()
+    let from = l.log.len()
+    l.pass(9 * SECOND)
+    assert l.log.len() == from
+    l.pass(2 * SECOND)
+    assert l.log.len() == from + 1 && l.log[from].bytes.len() == TRANSPORT_LEN
+    l.pass(100 * SECOND)
+    assert l.log.len() == from + 1
+}
+
+test "a silent peer causes a new handshake, and attempts end after ninety seconds" {
+    let l = lab(0, 0, 0, 100)?
+    assert l.ends[0].send(packet(1, 2, 30), l.now)
+    l.pass(20 * SECOND)
+    l.lose = true
+    let from = l.log.len()
+    assert l.ends[0].send(packet(1, 2, 30), l.now)
+    l.pass(14 * SECOND)
+    assert l.kinds(from) == "4"
+    l.pass(200 * SECOND)
+    // The first attempt and nineteen repeats, as wireguard-go does it.
+    assert l.kinds(from) == "411111111111111111111"
+    // Nine minutes after the last session the keys are gone.
+    l.pass(700 * SECOND)
+    assert !l.ends[0].sessions[0].live && l.ends[0].slots.len() == 0
+    // The network is back.
+    l.lose = false
+    assert l.ends[0].send(packet(1, 2, 40), l.now)
+    l.settle()
+    assert l.got[1].len() == 2
+}
+
+test "an expired session is not used" {
+    let l = lab(0, 0, 0, 100)?
+    assert l.ends[0].send(packet(1, 2, 30), l.now)
+    l.settle()
+    assert l.ends[0].send(packet(1, 2, 31), l.now)
+    let .Some(.Send { bytes, .. }) = l.ends[0].poll() else { fail Refused {} }
+    l.now += 181 * SECOND
+    l.ends[1].datagram(l.homes[0], bytes, l.now)
+    assert l.ends[1].refused() == 1
+    assert l.ends[0].send(packet(1, 2, 32), l.now)
+    let from = l.log.len()
+    l.settle()
+    assert l.kinds(from) == "124" && l.got[1].len() == 2
+}
+
+test "persistent keepalives" {
+    let l = lab(0, 0, 25, 100)?
+    l.settle()
+    assert l.kinds(0) == "124"
+    l.pass(101 * SECOND)
+    assert l.kinds(3) == "4444"
+}
+
+test "a peer that moves is followed" {
+    let l = lab(0, 0, 0, 100)?
+    assert l.ends[0].send(packet(1, 2, 30), l.now)
+    l.settle()
+    l.homes[0] = std.sys.SocketAddr.localhost(6000)
+    assert l.ends[0].send(packet(1, 2, 31), l.now)
+    l.settle()
+    assert l.ends[1].send(packet(2, 1, 32), l.now)
+    l.settle()
+    assert l.got[0].len() == 1
+}
+
+test "both sides start at once" {
+    let l = lab(0, 0, 0, 100)?
+    l.ends[1].set_endpoint(0, l.homes[0])
+    assert l.ends[0].send(packet(1, 2, 30), l.now)
+    assert l.ends[1].send(packet(2, 1, 30), l.now)
+    l.pass(12 * SECOND)
+    assert l.got[0].len() == 1 && l.got[1].len() == 1
+}
+
+test "a busy responder asks for a cookie" {
+    let l = lab(0, 0, 0, 0)?
+    // The initiator checks nobody: only device 1 is busy.
+    l.ends[0].busy_after = 100
+    assert l.ends[0].send(packet(1, 2, 30), l.now)
+    l.settle()
+    assert l.kinds(0) == "13" && l.got[1].is_empty()
+    // The repeat carries the cookie.
+    l.pass(6 * SECOND)
+    assert l.kinds(0) == "13124" && l.got[1].len() == 1
+    // From another address the same message is not enough.
+    let first = l.log[2].bytes.clone()
+    l.ends[1].datagram(std.sys.SocketAddr.localhost(6001), first, l.now)
+    let .Some(.Send { bytes, .. }) = l.ends[1].poll() else { fail Refused {} }
+    assert bytes[0] == 3
+}
+
+test "removing a peer" {
+    let l = lab(0, 0, 0, 100)?
+    assert l.ends[0].send(packet(1, 2, 30), l.now)
+    l.settle()
+    l.ends[1].remove_peer(0)
+    assert l.ends[0].send(packet(1, 2, 30), l.now)
+    l.settle()
+    assert l.got[1].len() == 1 && l.ends[1].stats(0) is .None && l.ends[1].slots.len() == 0
+    assert l.ends[1].wake_at() == NEVER
+    // Its key may be added again.
+    assert l.ends[1].add_peer(PeerConfig { public_key: public_key(key(1)) }, l.now)? == 1
+    assert (try l.ends[1].add_peer(PeerConfig { public_key: public_key(key(1)) }, l.now)) is .Err(_)
+    assert (try l.ends[1].add_peer(PeerConfig { public_key: [0; 32] }, l.now)) is .Err(_)
+}
+
+test "each handshake has its own ephemeral key and the seed moves on" {
+    let l = lab(0, 0, 0, 100)?
+    let before = l.ends[0].seed
+    l.ends[0].rekey(0, l.now)
+    l.settle()
+    let middle = l.ends[0].seed
+    l.now += 6 * SECOND
+    l.ends[0].rekey(0, l.now)
+    l.settle()
+    assert l.kinds(0) == "124124"
+    assert l.log[0].bytes[8..40] != l.log[3].bytes[8..40] && l.log[1].bytes[12..44] != l.log[4].bytes[12..44]
+    assert before != middle && middle != l.ends[0].seed
+}

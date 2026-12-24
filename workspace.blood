@@ -1,2 +1,2 @@
 /// Network protocols for Blood. Each member is its own package.
-Workspace { members: [] }
+Workspace { members: ["wireguard", "wireguard/drive"] }

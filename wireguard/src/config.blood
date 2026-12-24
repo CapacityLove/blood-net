@@ -1,0 +1,66 @@
+/// The configuration format of `wg setconf`: `[Interface]` with PrivateKey and ListenPort, `[Peer]` with PublicKey,
+/// PresharedKey, Endpoint, AllowedIPs and PersistentKeepalive. The keys that only wg-quick knows are refused.
+namespace wireguard
+
+pub struct Config { pub device: DeviceConfig, pub port: u16 = 0, pub peers: Vec<PeerConfig> = [] }
+
+pub fn parse_key(text: str) -> [u8; 32] fails { Malformed } {
+    let raw = std.enc.base64_decode_vec(text, .Standard) catch { _ => fail Malformed { what: "key" } }
+    if raw.len() != 32 { fail Malformed { what: "key" } }
+    array32(raw)
+}
+
+pub fn key_text(key: [u8; 32]) -> str { std.enc.base64_str(key, .Standard) }
+
+priv fn number(text: str, most: u64) -> u64 fails { Malformed } {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => fail Malformed { what: text.clone() } }
+    if n > most { fail Malformed { what: text.clone() } }
+    n
+}
+
+pub fn Config.parse(text: str) -> Config fails { Malformed } {
+    let private: Option<[u8; 32]> = .None
+    let port: u64 = 0
+    let peers: Vec<PeerConfig> = []
+    let keyed = true
+    let inside = false
+    for raw in text.lines() {
+        let line = raw[0..raw.find("#") catch { std.NotFound { .. } => raw.len() }].trim()
+        if line == "" { continue }
+        if line == "[Interface]" { inside = true; continue }
+        if line == "[Peer]" {
+            if !keyed { fail Malformed { what: "[Peer] without PublicKey" } }
+            peers.push(PeerConfig { public_key: [0; 32] })
+            keyed = false
+            inside = false
+            continue
+        }
+        let eq = line.find("=") catch { std.NotFound { .. } => fail Malformed { what: line } }
+        let name = line[0..eq].trim()
+        let value = line[eq + 1..line.len()].trim()
+        if inside {
+            match name {
+                "PrivateKey" => private = .Some(parse_key(value)?)
+                "ListenPort" => port = number(value, 65535)?
+                _ => fail Malformed { what: name }
+            }
+            continue
+        }
+        if peers.is_empty() { fail Malformed { what: name } }
+        let i = peers.len() - 1
+        match name {
+            "PublicKey" => {
+                peers[i].public_key = parse_key(value)?
+                keyed = true
+            }
+            "PresharedKey" => peers[i].preshared_key = parse_key(value)?
+            "Endpoint" => peers[i].endpoint = .Some(std.sys.SocketAddr.parse(value) catch { std.Malformed { .. } => fail Malformed { what: value } })
+            "AllowedIPs" => for part in value.split(",") { if part.trim() != "" { peers[i].allowed_ips.push(Cidr.parse(part.trim())?) } }
+            "PersistentKeepalive" => peers[i].keepalive = if value == "off" { 0 } else { number(value, 65535)? }
+            _ => fail Malformed { what: name }
+        }
+    }
+    if !keyed { fail Malformed { what: "[Peer] without PublicKey" } }
+    let .Some(key) = private else { fail Malformed { what: "no PrivateKey" } }
+    Config { device: DeviceConfig { private_key: key }, port: port.to_u16(), peers }
+}

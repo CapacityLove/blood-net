@@ -1,0 +1,207 @@
+/// wgdrive CONFIG TUN_PORT   runs an interface; the configuration is in the `wg setconf` format
+/// wgdrive genkey            prints a private key
+/// wgdrive pubkey            reads a private key from stdin, prints the public one
+/// wgdrive bench             encrypts and decrypts packets of 1420 bytes in memory, on one core
+/// wgdrive prim              answers for comparison with other implementations, lines of hex on stdin
+///
+/// IP packets go in and out as datagrams of a socket on 127.0.0.1:TUN_PORT; decrypted ones are sent to whoever wrote to it last.
+/// A datagram that starts with `!` is a command: `!rekey`, `!roam` (a new UDP socket), `!stats`, `!quit`.
+namespace wgdrive
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "genkey" { return keys(false) }
+    if args.len() == 1 && args[0] == "pubkey" { return keys(true) }
+    if args.len() == 1 && args[0] == "prim" { return primitives() }
+    if args.len() == 1 && args[0] == "bench" { return bench() }
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: wgdrive CONFIG TUN_PORT | genkey | pubkey | bench | prim")
+        return 2
+    }
+    try {
+        run(args[0], std.num.parse_u64(args[1])?.to_u16())?
+        0
+    } catch {
+        wireguard.Malformed { what } => { std.sys.Stdio.eprintln("bad configuration: $what"); 1 }
+        wireguard.Refused {} => { std.sys.Stdio.eprintln("a peer's key is not usable or is there twice"); 1 }
+        std.Malformed { .. } | std.Overflow { .. } => { std.sys.Stdio.eprintln("not text or not a port"); 1 }
+        std.sys.IoError { .. } | std.os.Errno { .. } => { std.sys.Stdio.eprintln("input or output error"); 1 }
+    }
+}
+
+priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, std.sys.Random.bytes(32)?)
+    out
+}
+
+priv fn stdin() -> str needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    loop { if (std.sys.Stdio.read_in(mut b) ?? 0) == 0 { break } }
+    b.to_str_range(0, b.len()) ?? ""
+}
+
+priv fn keys(public: bool) -> u8 needs { std.sys.Host } {
+    let key = try { if public { wireguard.public_key(wireguard.parse_key(stdin().trim())?) } else { wireguard.private_key(random32()?) } } catch {
+        wireguard.Malformed { .. } | std.os.Errno { .. } => return 1
+    }
+    std.sys.Stdio.write_out("${wireguard.key_text(key)}\n") ?? ()
+    0
+}
+
+struct Drive { device: wireguard.Device, wire: std.os.Fd, tun: std.os.Fd, poller: std.sys.Poller, user: Option<std.sys.SocketAddr> = .None, quit: bool = false }
+
+priv fn bind(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(at)?
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    fd
+}
+
+priv fn run(path: str, tun_port: u16) needs { std.sys.Host } fails { wireguard.Malformed, wireguard.Refused, std.Malformed, std.sys.IoError, std.os.Errno } {
+    let cfg = wireguard.Config.parse(std.sys.Fs.read_text(path)?)?
+    let now = std.sys.Clock.now()
+    let device = wireguard.Device.new(cfg.device, random32()?, now, std.sys.Clock.wall().ns.to_u64())
+    for p in cfg.peers { let _ = device.add_peer(p, now)? }
+    let d = Drive { device, wire: bind(std.sys.SocketAddr.unspecified(cfg.port))?, tun: bind(std.sys.SocketAddr.localhost(tun_port))?, poller: std.sys.Poll.open()? }
+    let done: Result<(), std.sys.IoError> = try d.work()
+    let Drive { wire, tun, poller, .. } = move d
+    std.sys.Net.close_quiet(move wire)
+    std.sys.Net.close_quiet(move tun)
+    std.sys.Poll.close(mut poller) ?? ()
+    done?
+}
+
+priv fn Drive.work(mut d: Drive) needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(mut d.poller, d.wire.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    std.sys.Poll.register_fd(mut d.poller, d.tun.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    std.sys.Stdio.write_out("wire ${std.sys.Net.local_port(d.wire)?} tun ${std.sys.Net.local_port(d.tun)?}\n")?
+    let ready: Vec<std.sys.PollEvent> = []
+    let b = std.bytes.Bytes.with_capacity(65536)
+    while !d.quit {
+        d.act()
+        let now = std.sys.Clock.now()
+        let at = d.device.wake_at()
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut d.poller, mut ready, .Some(std.num.min(at - std.num.min(at, now), 1_000_000_000)))?
+        // A bounded batch per socket, so one of them cannot starve the other.
+        for _ in 0..64 {
+            b.clear()
+            let info = std.sys.Net.recv_from(d.wire, mut b, 65535) catch { std.sys.IoError { .. } => break }
+            d.device.datagram(info.addr, b.view_of(), std.sys.Clock.now())
+            d.act()
+        }
+        for _ in 0..64 {
+            b.clear()
+            let info = std.sys.Net.recv_from(d.tun, mut b, 65535) catch { std.sys.IoError { .. } => break }
+            if info.addr != std.sys.SocketAddr.localhost(info.addr.port()) { continue }
+            d.user = .Some(info.addr)
+            if !b.is_empty() && b.byte(0) == '!' { d.command(b.to_str_range(0, b.len()) ?? "")? } else { let _ = d.device.send(b.view_of(), std.sys.Clock.now()) }
+            d.act()
+        }
+        let after = std.sys.Clock.now()
+        if after >= d.device.wake_at() { d.device.wake(after) }
+    }
+}
+
+/// Carries out what the device asks for. A full socket buffer loses a packet, as any network may.
+priv fn Drive.act(mut d: Drive) needs { std.sys.Net } {
+    while d.device.poll() is .Some(a) {
+        match move a {
+            .Send { to, bytes } => { let _ = std.sys.Net.send_to(d.wire, to, bytes) ?? 0 }
+            .Packet { bytes, .. } => if d.user is .Some(to) { let _ = std.sys.Net.send_to(d.tun, to, bytes) ?? 0 }
+        }
+    }
+}
+
+priv fn Drive.command(mut d: Drive, text: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    match text {
+        "!rekey" => d.device.rekey(0, now)
+        "!quit" => d.quit = true
+        "!roam" => {
+            let fresh = bind(std.sys.SocketAddr.unspecified(0))?
+            std.sys.Poll.deregister_fd(mut d.poller, d.wire.borrow()) ?? ()
+            std.sys.Net.close_quiet(std.mem.replace<std.os.Fd>(mut d.wire, move fresh))
+            std.sys.Poll.register_fd(mut d.poller, d.wire.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        }
+        "!stats" => {
+            let line = "!"
+            for i in 0u64..1024 {
+                let .Some(s) = d.device.stats(i) else { break }
+                let where = if s.endpoint is .Some(e) { e.text() } else { "none" }
+                line.push("peer $i handshakes ${s.handshakes} sent ${s.sent} received ${s.received} endpoint $where; ")
+            }
+            line.push("refused ${d.device.refused()}")
+            if d.user is .Some(to) { let _ = std.sys.Net.send_to(d.tun, to, line) ?? 0 }
+        }
+        _ => {}
+    }
+}
+
+/// kdf KEY INPUT | xseal KEY NONCE AAD PLAIN
+priv fn primitives() -> u8 needs { std.sys.Stdio } {
+    let out = ""
+    for line in stdin().lines() {
+        let w = line.split(" ")
+        let a = [std.enc.hex_decode_vec(x) ?? [] for x in w]
+        if a.len() < 3 || a[1].len() != 32 { return 1 }
+        let key: [u8; 32] = [0; 32]
+        let _ = std.slice.copy_bytes(mut key, a[1])
+        if w[0] == "kdf" {
+            let d = wireguard.derive(key, a[2])
+            out.push("${std.enc.hex_str(d.a)}${std.enc.hex_str(d.b)}${std.enc.hex_str(d.c)}\n")
+            continue
+        }
+        if a.len() != 5 || a[2].len() != 24 { return 1 }
+        let sealed = std.bytes.Bytes.new()
+        wireguard.xseal(key, a[2], a[3], a[4], mut sealed)
+        let back = std.bytes.Bytes.new()
+        wireguard.xopen(key, a[2], a[3], sealed.view_of(), mut back) catch { wireguard.Refused {} => return 1 }
+        if back.view_of() != a[4].view_of() { return 1 }
+        out.push("${std.enc.hex_str(sealed.view_of())}\n")
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
+
+priv fn bench() -> u8 needs { std.sys.Host } {
+    let keys = [wireguard.private_key([1u8; 32]), wireguard.private_key([2u8; 32])]
+    let homes = [std.sys.SocketAddr.localhost(1), std.sys.SocketAddr.localhost(2)]
+    let ends: Vec<wireguard.Device> = []
+    let start = std.sys.Clock.now()
+    for i: u64 in 0..2 {
+        // The bench needs no secrets, so the seeds are constant.
+        let d = wireguard.Device.new(wireguard.DeviceConfig { private_key: keys[i] }, [i.to_u8() + 3; 32], start, start)
+        let all: Vec<wireguard.Cidr> = [wireguard.Cidr.parse("0.0.0.0/0") catch { wireguard.Malformed { .. } => return 1 }]
+        let _ = d.add_peer(wireguard.PeerConfig { public_key: wireguard.public_key(keys[1 - i]), endpoint: .Some(homes[1 - i]), allowed_ips: all }, start) catch {
+            wireguard.Refused {} => return 1
+        }
+        ends.push(d)
+    }
+    let p = Vec.filled<u8>(1420, 0)
+    p[0] = 0x45
+    p[2] = 5
+    p[3] = 140
+    let rounds: u64 = 400_000
+    let got: u64 = 0
+    let from = std.sys.Clock.now()
+    for _ in 0..rounds {
+        let _ = ends[0].send(p, start)
+        loop {
+            let moved = false
+            for i: u64 in 0..2 {
+                while ends[i].poll() is .Some(a) {
+                    moved = true
+                    match move a {
+                        .Send { bytes, .. } => ends[1 - i].datagram(homes[i], bytes, start)
+                        .Packet { .. } => got += 1
+                    }
+                }
+            }
+            if !moved { break }
+        }
+    }
+    let ns = std.sys.Clock.now() - from
+    std.sys.Stdio.write_out("${got} packets of 1420 bytes sealed and opened, ${ns / rounds} ns each, ${rounds * 1420 * 8 * 1000 / ns} Mbit/s\n") ?? ()
+    if got == rounds { 0 } else { 1 }
+}

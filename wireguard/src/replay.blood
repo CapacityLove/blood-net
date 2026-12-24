@@ -1,0 +1,25 @@
+/// The sliding window against replayed counters (RFC 6479), as wide as in wireguard-go: 8128 messages.
+namespace wireguard
+
+const REPLAY_BLOCKS: u64 = 128
+const REPLAY_WINDOW: u64 = (REPLAY_BLOCKS - 1) * 64
+
+struct Replay { priv last: u64 = 0, priv ring: Vec<u64> }
+
+pub fn Replay.new() -> Replay { Replay { ring: Vec.filled<u64>(REPLAY_BLOCKS, 0) } }
+
+/// Accepts a counter once. Call it only after the message has been authenticated.
+pub fn Replay.accept(mut r: Replay, counter: u64) -> bool {
+    let block = counter / 64
+    if counter > r.last {
+        let now = r.last / 64
+        for i in 1..std.num.min(block - now, REPLAY_BLOCKS) + 1 { r.ring[(now + i) % REPLAY_BLOCKS] = 0 }
+        r.last = counter
+    } else if r.last - counter > REPLAY_WINDOW {
+        return false
+    }
+    let bit: u64 = 1 << (counter % 64)
+    let old = r.ring[block % REPLAY_BLOCKS]
+    r.ring[block % REPLAY_BLOCKS] = old | bit
+    old & bit == 0
+}

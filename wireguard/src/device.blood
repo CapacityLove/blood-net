@@ -1,0 +1,580 @@
+/// One WireGuard interface with its peers. It owns no sockets and no clock: the caller brings datagrams, IP packets and the
+/// time, and carries out the actions from `poll`. The timers follow the paper (section 6) and wireguard-go.
+///
+/// EARLY and UNAUDITED: do not protect anything of value with it.
+namespace wireguard
+
+const SECOND: u64 = 1_000_000_000
+const REKEY_AFTER: u64 = 120 * SECOND
+const REJECT_AFTER: u64 = 180 * SECOND
+const REKEY_TIMEOUT: u64 = 5 * SECOND
+const KEEPALIVE_TIMEOUT: u64 = 10 * SECOND
+const COOKIE_LIFE: u64 = 120 * SECOND
+/// A responder takes at most one initiation from a peer in this time.
+const INITIATION_GAP: u64 = SECOND / 50
+/// Ninety seconds of attempts, one every five.
+const MAX_ATTEMPTS: u64 = 18
+const REKEY_AFTER_MESSAGES: u64 = 1u64 << 60
+const REJECT_AFTER_MESSAGES: u64 = std.u64.MAX - (1u64 << 13)
+const MAX_STAGED: u64 = 128
+const NEVER: u64 = std.u64.MAX
+const NO_KEY: u64 = std.u64.MAX
+
+pub struct DeviceConfig {
+    pub private_key: [u8; 32]
+    /// Handshake messages per second after which a sender must prove its address with a cookie.
+    pub busy_after: u64 = 100
+}
+
+pub struct PeerConfig {
+    pub public_key: [u8; 32]
+    /// All zeros is the same as no preshared key.
+    pub preshared_key: [u8; 32] = [0; 32]
+    /// Unknown until the peer speaks first, if absent.
+    pub endpoint: Option<std.sys.SocketAddr> = .None
+    pub allowed_ips: Vec<Cidr> = []
+    /// Seconds between unconditional keepalives; 0 switches them off.
+    pub keepalive: u64 = 0
+}
+
+pub enum Action {
+    /// Send this datagram from the interface's UDP socket.
+    Send { to: std.sys.SocketAddr, bytes: Vec<u8> }
+    /// A decrypted IP packet from this peer; its source address is allowed for the peer.
+    Packet { peer: u64, bytes: Vec<u8> }
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub endpoint: Option<std.sys.SocketAddr>
+    /// When the last handshake finished, on the clock of `now`; 0 is never.
+    pub handshake_at: u64
+    pub handshakes: u64
+    /// Bytes of datagrams, handshakes included.
+    pub sent: u64
+    pub received: u64
+}
+
+priv struct Session {
+    priv live: bool
+    priv peer: u64
+    priv keys: Keys
+    priv initiator: bool
+    priv born: u64
+    priv local: u32
+    priv remote: u32
+    priv counter: u64 = 0
+    priv replay: Replay
+}
+
+priv struct Peer {
+    priv live: bool = true
+    priv public: [u8; 32]
+    priv psk: [u8; 32]
+    priv static_shared: [u8; 32]
+    priv mac_key: [u8; 32]
+    priv cookie_key: [u8; 32]
+    priv endpoint: Option<std.sys.SocketAddr>
+    priv keepalive: u64
+    /// Indexes into `Device.sessions`. `next` waits for the initiator's first message.
+    priv current: u64 = NO_KEY
+    priv previous: u64 = NO_KEY
+    priv next: u64 = NO_KEY
+    priv offer: Option<Offer> = .None
+    priv offer_index: u32 = 0
+    /// The newest initiation accepted from this peer, and when.
+    priv stamp: [u8; 12] = [0; 12]
+    priv accepted_at: u64 = 0
+    priv last_mac: Option<[u8; 16]> = .None
+    priv cookie: [u8; 16] = [0; 16]
+    priv cookie_at: u64 = 0
+    priv staged: std.VecDeque<Vec<u8>> = std.VecDeque.new<Vec<u8>>()
+    priv handshake_sent: u64 = 0
+    priv attempts: u64 = 0
+    priv last_minute: bool = false
+    priv another_keepalive: bool = false
+    priv retry_at: u64 = NEVER
+    priv keepalive_at: u64 = NEVER
+    priv silence_at: u64 = NEVER
+    priv wipe_at: u64 = NEVER
+    priv persistent_at: u64 = NEVER
+    priv handshake_at: u64 = 0
+    priv handshakes: u64 = 0
+    priv sent: u64 = 0
+    priv received: u64 = 0
+}
+
+/// What a receiver index of ours stands for.
+@derive(Copy)
+priv enum Slot { Session { at: u64 }, Offer { peer: u64 } }
+
+pub struct Device {
+    priv me: Identity
+    priv busy_after: u64
+    priv seed: [u8; 32]
+    /// Added to `now`, gives Unix time.
+    priv unix_offset: u64
+    priv peers: Vec<Peer> = []
+    priv sessions: Vec<Session> = []
+    /// Our own random indexes, so an attacker cannot make them collide.
+    priv slots: Map<u32, Slot> = Map.new<u32, Slot>()
+    priv routes: Routes = Routes {}
+    priv out: std.VecDeque<Action> = std.VecDeque.new<Action>()
+    priv secret: [u8; 32] = [0; 32]
+    priv secret_at: u64 = 0
+    priv busy_from: u64 = 0
+    priv busy_count: u64 = 0
+    priv refused: u64 = 0
+}
+
+/// Makes an X25519 private key out of 32 random bytes.
+pub fn private_key(random: [u8; 32]) -> [u8; 32] {
+    let k = random
+    k[0] = k[0] & 248
+    k[31] = (k[31] & 127) | 64
+    k
+}
+
+pub fn public_key(private: [u8; 32]) -> [u8; 32] { std.crypto.x25519_public(private) }
+
+/// Starts an interface. `seed` is 32 fresh random bytes: every ephemeral key comes from it, so never use one twice.
+/// `now` is a monotonic clock in nanoseconds and `unix_ns` the wall clock at the same moment.
+pub fn Device.new(cfg: DeviceConfig, seed: [u8; 32], now: u64, unix_ns: u64) -> Device {
+    Device { me: Identity.new(cfg.private_key), busy_after: cfg.busy_after, seed, unix_offset: unix_ns - std.num.min(now, unix_ns), busy_from: now }
+}
+
+pub fn Device.public_key(d: Device) -> [u8; 32] { d.me.public }
+
+/// How many datagrams were thrown away as forged, repeated, unknown or malformed.
+pub fn Device.refused(d: Device) -> u64 { d.refused }
+
+/// Adds a peer and gives its number. A key that is this device's own, unusable or already present is refused.
+pub fn Device.add_peer(mut d: Device, cfg: PeerConfig, now: u64) -> u64 fails { Refused } {
+    if cfg.public_key == d.me.public || d.peer_of(cfg.public_key) is .Some(_) { fail Refused {} }
+    let id = d.peers.len()
+    let p = Peer {
+        public: cfg.public_key, psk: cfg.preshared_key, static_shared: shared(d.me.private, cfg.public_key)?, mac_key: mac_key(cfg.public_key),
+        cookie_key: cookie_key(cfg.public_key), endpoint: cfg.endpoint, keepalive: cfg.keepalive * SECOND,
+    }
+    d.peers.push(p)
+    for c in cfg.allowed_ips { d.routes.add(c, id) }
+    if cfg.keepalive > 0 && cfg.endpoint is .Some(_) { d.keepalive(id, now) }
+    id
+}
+
+/// Forgets a peer, its keys and its routes. Its number is not used again.
+pub fn Device.remove_peer(mut d: Device, id: u64) {
+    if !d.known(id) { return }
+    d.forget_keys(id)
+    d.routes.drop_peer(id)
+    d.peers[id].live = false
+    d.peers[id].staged.clear()
+    d.peers[id].endpoint = .None
+    std.mem.volatile_zero(mut d.peers[id].psk)
+    std.mem.volatile_zero(mut d.peers[id].static_shared)
+    d.peers[id].retry_at = NEVER
+    d.peers[id].keepalive_at = NEVER
+    d.peers[id].silence_at = NEVER
+    d.peers[id].wipe_at = NEVER
+    d.peers[id].persistent_at = NEVER
+}
+
+pub fn Device.set_endpoint(mut d: Device, id: u64, to: std.sys.SocketAddr) { if d.known(id) { d.peers[id].endpoint = .Some(to) } }
+
+/// Gives the block to this peer, taking it from another one if needed.
+pub fn Device.allow(mut d: Device, id: u64, to: Cidr) { if d.known(id) { d.routes.add(to, id) } }
+
+pub fn Device.stats(d: Device, id: u64) -> Option<Stats> {
+    if !d.known(id) { return .None }
+    .Some(Stats { endpoint: d.peers[id].endpoint, handshake_at: d.peers[id].handshake_at, handshakes: d.peers[id].handshakes, sent: d.peers[id].sent, received: d.peers[id].received })
+}
+
+/// Starts a new handshake now, unless one was started within the last five seconds.
+pub fn Device.rekey(mut d: Device, id: u64, now: u64) { if d.known(id) { d.initiate(id, false, now) } }
+
+/// Takes the next action. Call it after every other call until it answers `None`.
+pub fn Device.poll(mut d: Device) -> Option<Action> { d.out.pop_front() }
+
+/// Encrypts an IP packet for the peer its destination belongs to. False if nobody's allowed IPs cover it or it is not an IP
+/// packet. Before the first handshake packets wait, at most 128 per peer; then the oldest are lost.
+pub fn Device.send(mut d: Device, packet: [u8], now: u64) -> bool {
+    let .Some(h) = header(packet) else { return false }
+    if h.len != packet.len { return false }
+    let .Some(id) = d.routes.find(h.v6, packet[h.dst..h.dst + h.width]) else { return false }
+    if d.peers[id].endpoint is .None { return false }
+    if d.peers[id].staged.is_empty() && d.usable(id, now) {
+        d.transmit(id, packet, now)
+        return true
+    }
+    if d.peers[id].staged.len() == MAX_STAGED { let _ = d.peers[id].staged.pop_front() }
+    d.peers[id].staged.push_back(std.slice.to_vec(packet))
+    d.flush(id, now)
+    true
+}
+
+/// Takes a datagram from the UDP socket. Anything invalid is dropped and counted in `refused`.
+pub fn Device.datagram(mut d: Device, from: std.sys.SocketAddr, bytes: [u8], now: u64) {
+    let fine = try {
+        if bytes.len < 4 { fail Refused {} }
+        match std.bytes.load_u32_le(bytes, 0) {
+            1 if bytes.len == INITIATION_LEN => d.on_initiation(from, bytes, now)?
+            2 if bytes.len == RESPONSE_LEN => d.on_response(from, bytes, now)?
+            3 if bytes.len == COOKIE_LEN => d.on_cookie(bytes, now)?
+            4 if bytes.len >= TRANSPORT_LEN => d.on_transport(from, bytes, now)?
+            _ => fail Refused {}
+        }
+        true
+    } catch { Refused {} => false }
+    if !fine { d.refused += 1 }
+}
+
+/// When `wake` is due; `u64.MAX` if nothing is planned.
+pub fn Device.wake_at(d: Device) -> u64 {
+    let at = NEVER
+    for p in d.peers {
+        at = std.num.min(at, std.num.min(p.retry_at, std.num.min(p.keepalive_at, std.num.min(p.silence_at, std.num.min(p.wipe_at, p.persistent_at)))))
+    }
+    at
+}
+
+/// Runs the timers that are due.
+pub fn Device.wake(mut d: Device, now: u64) {
+    for id in 0..d.peers.len() {
+        if d.peers[id].retry_at <= now { d.retry(id, now) }
+        if d.peers[id].keepalive_at <= now {
+            d.peers[id].keepalive_at = NEVER
+            d.keepalive(id, now)
+            if d.peers[id].another_keepalive {
+                d.peers[id].another_keepalive = false
+                d.peers[id].keepalive_at = now + KEEPALIVE_TIMEOUT
+            }
+        }
+        if d.peers[id].silence_at <= now {
+            d.peers[id].silence_at = NEVER
+            d.initiate(id, false, now)
+        }
+        if d.peers[id].wipe_at <= now {
+            d.peers[id].wipe_at = NEVER
+            d.forget_keys(id)
+        }
+        if d.peers[id].persistent_at <= now {
+            d.peers[id].persistent_at = NEVER
+            d.keepalive(id, now)
+            // Without a session the keepalive waits for a handshake; ask again later either way.
+            d.traversal(id, now)
+        }
+    }
+}
+
+priv fn Device.known(d: Device, id: u64) -> bool { id < d.peers.len() && d.peers[id].live }
+
+priv fn Device.peer_of(d: Device, public: [u8; 32]) -> Option<u64> {
+    for i in 0..d.peers.len() { if d.peers[i].live && d.peers[i].public == public { return .Some(i) } }
+    .None
+}
+
+/// The seed moves on with every draw, so what is in memory now does not give away earlier ephemeral keys.
+priv fn Device.random(mut d: Device) -> [u8; 32] {
+    let next = derive(d.seed, "wireguard random")
+    d.seed = next.a
+    next.b
+}
+
+/// Up to a third of a second, so that both sides do not keep starting handshakes at once.
+priv fn Device.jitter(mut d: Device) -> u64 { std.bytes.load_u64_le(d.random(), 0) % 334_000_000 }
+
+priv fn Device.new_index(mut d: Device, slot: Slot) -> u32 {
+    loop {
+        let i = std.bytes.load_u32_le(d.random(), 0)
+        if d.slots.contains(i) { continue }
+        d.slots.insert(i, slot)
+        break i
+    }
+}
+
+priv fn Device.emit(mut d: Device, id: u64, move bytes: Vec<u8>) {
+    let .Some(to) = d.peers[id].endpoint else { return }
+    d.peers[id].sent += bytes.len()
+    d.out.push_back(.Send { to, bytes })
+}
+
+// Timers: names of events as in the paper and wireguard-go.
+
+/// Any authenticated message went out or came in.
+priv fn Device.traversal(mut d: Device, id: u64, now: u64) { if d.peers[id].keepalive > 0 { d.peers[id].persistent_at = now + d.peers[id].keepalive } }
+
+priv fn Device.on_sent(mut d: Device, id: u64, now: u64) {
+    d.traversal(id, now)
+    d.peers[id].keepalive_at = NEVER
+}
+
+priv fn Device.on_received(mut d: Device, id: u64, from: std.sys.SocketAddr, len: u64, now: u64) {
+    d.peers[id].endpoint = .Some(from)
+    d.peers[id].received += len
+    d.traversal(id, now)
+    d.peers[id].silence_at = NEVER
+}
+
+priv fn Device.handshake_done(mut d: Device, id: u64, now: u64) {
+    d.peers[id].retry_at = NEVER
+    d.peers[id].attempts = 0
+    d.peers[id].last_minute = false
+    d.peers[id].handshake_at = now
+    d.peers[id].handshakes += 1
+}
+
+priv fn Device.retry(mut d: Device, id: u64, now: u64) {
+    d.peers[id].retry_at = NEVER
+    if d.peers[id].attempts <= MAX_ATTEMPTS {
+        d.peers[id].attempts += 1
+        d.initiate(id, true, now)
+        return
+    }
+    d.peers[id].keepalive_at = NEVER
+    d.peers[id].staged.clear()
+    if d.peers[id].wipe_at == NEVER { d.peers[id].wipe_at = now + 3 * REJECT_AFTER }
+}
+
+// Sessions.
+
+priv fn Device.usable(d: Device, id: u64, now: u64) -> bool {
+    let k = d.peers[id].current
+    k != NO_KEY && d.sessions[k].counter < REJECT_AFTER_MESSAGES && now - std.num.min(now, d.sessions[k].born) < REJECT_AFTER
+}
+
+priv fn Device.end_session(mut d: Device, k: u64) {
+    if k == NO_KEY { return }
+    let _ = d.slots.remove(d.sessions[k].local)
+    std.mem.volatile_zero(mut d.sessions[k].keys.send)
+    std.mem.volatile_zero(mut d.sessions[k].keys.recv)
+    d.sessions[k].live = false
+}
+
+priv fn Device.end_offer(mut d: Device, id: u64) {
+    if d.peers[id].offer is .None { return }
+    let _ = d.slots.remove(d.peers[id].offer_index)
+    d.peers[id].offer = .None
+}
+
+priv fn Device.forget_keys(mut d: Device, id: u64) {
+    d.end_session(d.peers[id].current)
+    d.end_session(d.peers[id].previous)
+    d.end_session(d.peers[id].next)
+    d.peers[id].current = NO_KEY
+    d.peers[id].previous = NO_KEY
+    d.peers[id].next = NO_KEY
+    d.end_offer(id)
+}
+
+priv fn Device.add_session(mut d: Device, id: u64, keys: Keys, initiator: bool, local: u32, remote: u32, now: u64) {
+    let s = Session { live: true, peer: id, keys, initiator, born: now, local, remote, replay: Replay.new() }
+    let k = for i in 0..d.sessions.len() { if !d.sessions[i].live { break i } } else { d.sessions.len() }
+    if k == d.sessions.len() { d.sessions.push(s) } else { d.sessions[k] = s }
+    d.slots.insert(local, .Session { at: k })
+    d.peers[id].wipe_at = now + 3 * REJECT_AFTER
+    if !initiator {
+        // The initiator has to confirm the keys first, so this side keeps sending with the current ones.
+        d.end_session(d.peers[id].next)
+        d.end_session(d.peers[id].previous)
+        d.peers[id].next = k
+        d.peers[id].previous = NO_KEY
+        return
+    }
+    if d.peers[id].next != NO_KEY {
+        d.end_session(d.peers[id].current)
+        d.end_session(d.peers[id].previous)
+        d.peers[id].previous = d.peers[id].next
+        d.peers[id].next = NO_KEY
+    } else {
+        d.end_session(d.peers[id].previous)
+        d.peers[id].previous = d.peers[id].current
+    }
+    d.peers[id].current = k
+}
+
+// Sending.
+
+priv fn Device.initiate(mut d: Device, id: u64, again: bool, now: u64) {
+    if !again { d.peers[id].attempts = 0 }
+    if d.peers[id].endpoint is .None { return }
+    let last = d.peers[id].handshake_sent
+    if last > 0 && now - std.num.min(now, last) < REKEY_TIMEOUT { return }
+    d.end_offer(id)
+    let index = d.new_index(.Offer { peer: id })
+    let ephemeral = private_key(d.random())
+    let b = std.bytes.Bytes.with_capacity(INITIATION_LEN)
+    let offer = write_initiation(d.me, d.peers[id].public, d.peers[id].static_shared, ephemeral, index, tai64n(now + d.unix_offset), mut b) catch {
+        Refused {} => {
+            let _ = d.slots.remove(index)
+            return
+        }
+    }
+    d.peers[id].offer = .Some(offer)
+    d.peers[id].offer_index = index
+    d.peers[id].handshake_sent = now
+    d.add_macs(id, mut b, now)
+    d.on_sent(id, now)
+    d.emit(id, b.into_vec())
+    d.peers[id].retry_at = now + REKEY_TIMEOUT + d.jitter()
+}
+
+priv fn Device.add_macs(mut d: Device, id: u64, mut b: std.bytes.Bytes, now: u64) {
+    let mac = mac16(d.peers[id].mac_key, b.view_of())
+    b.push_bytes(mac)
+    d.peers[id].last_mac = .Some(mac)
+    let at = d.peers[id].cookie_at
+    b.push_bytes(if at > 0 && now - std.num.min(now, at) < COOKIE_LIFE { mac16(d.peers[id].cookie, b.view_of()) } else { [0u8; 16] })
+}
+
+/// Sends an empty message, or what is waiting.
+priv fn Device.keepalive(mut d: Device, id: u64, now: u64) {
+    if d.peers[id].staged.is_empty() && d.peers[id].endpoint is .Some(_) { d.peers[id].staged.push_back([]) }
+    d.flush(id, now)
+}
+
+/// Sends what is waiting, or starts a handshake for it.
+priv fn Device.flush(mut d: Device, id: u64, now: u64) {
+    if d.peers[id].staged.is_empty() { return }
+    if !d.usable(id, now) {
+        d.initiate(id, false, now)
+        return
+    }
+    while d.peers[id].staged.pop_front() is .Some(p) { d.transmit(id, p, now) }
+}
+
+priv fn Device.transmit(mut d: Device, id: u64, packet: [u8], now: u64) {
+    let k = d.peers[id].current
+    let counter = d.sessions[k].counter
+    d.sessions[k].counter = counter + 1
+    let padded = (packet.len + 15) / 16 * 16
+    let b = std.bytes.Bytes.with_capacity(padded + TRANSPORT_LEN)
+    b.push_u32_le(4)
+    b.push_u32_le(d.sessions[k].remote)
+    b.push_u64_le(counter)
+    let zeros: [u8; 16] = [0; 16]
+    try { std.crypto.chacha20_poly1305_seal_spans(d.sessions[k].keys.send, nonce_of(counter), "", packet, zeros[0..padded - packet.len], "", mut b)? } catch {
+        std.crypto.AeadSealError.InputTooLong => return
+    }
+    d.on_sent(id, now)
+    if packet.len > 0 && d.peers[id].silence_at == NEVER { d.peers[id].silence_at = now + KEEPALIVE_TIMEOUT + REKEY_TIMEOUT + d.jitter() }
+    d.emit(id, b.into_vec())
+    if counter >= REKEY_AFTER_MESSAGES || d.sessions[k].initiator && now - std.num.min(now, d.sessions[k].born) >= REKEY_AFTER { d.initiate(id, false, now) }
+}
+
+// Receiving.
+
+/// Checks mac1 and, when there are too many handshakes, mac2. A sender without a valid mac2 gets a cookie.
+priv fn Device.admit(mut d: Device, from: std.sys.SocketAddr, msg: [u8], now: u64) fails { Refused } {
+    let at1 = msg.len - 32
+    let at2 = msg.len - 16
+    if !std.crypto.ct_eq(mac16(d.me.mac_key, msg[0..at1]), msg[at1..at2]) { fail Refused {} }
+    if now - std.num.min(now, d.busy_from) >= SECOND {
+        // A busy second makes the next one busy too.
+        d.busy_count = if now - d.busy_from < 2 * SECOND && d.busy_count > d.busy_after { d.busy_after } else { 0 }
+        d.busy_from = now
+    }
+    d.busy_count += 1
+    if d.busy_count <= d.busy_after { return }
+    if d.secret_at == 0 || now - std.num.min(now, d.secret_at) >= COOKIE_LIFE {
+        d.secret = d.random()
+        d.secret_at = now
+    }
+    let cookie = mac16(d.secret, address_bytes(from))
+    if std.crypto.ct_eq(mac16(cookie, msg[0..at2]), msg[at2..msg.len]) { return }
+    let nonce = d.random()
+    let b = std.bytes.Bytes.with_capacity(COOKIE_LEN)
+    b.push_u32_le(3)
+    b.push_bytes(msg[4..8])
+    b.push_bytes(nonce[0..24])
+    xseal(d.me.cookie_key, nonce[0..24], msg[at1..at2], cookie, mut b)
+    d.out.push_back(.Send { to: from, bytes: b.into_vec() })
+    fail Refused {}
+}
+
+priv fn address_bytes(a: std.sys.SocketAddr) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(18)
+    match a.ip() {
+        .V4(ip) => b.push_bytes(ip.octets())
+        .V6(ip) => b.push_bytes(ip.octets())
+    }
+    b.push_u16_le(a.port())
+    b.into_vec()
+}
+
+priv fn Device.on_initiation(mut d: Device, from: std.sys.SocketAddr, msg: [u8], now: u64) fails { Refused } {
+    d.admit(from, msg, now)?
+    let i = read_initiation(d.me, msg)?
+    let .Some(id) = d.peer_of(i.static) else { fail Refused {} }
+    if !later(i.stamp, d.peers[id].stamp) { fail Refused {} }
+    let last = d.peers[id].accepted_at
+    if last > 0 && now - std.num.min(now, last) < INITIATION_GAP { fail Refused {} }
+    d.peers[id].stamp = i.stamp
+    d.peers[id].accepted_at = now
+    let index = std.bytes.load_u32_le(d.random(), 0)
+    while d.slots.contains(index) { index = std.bytes.load_u32_le(d.random(), 0) }
+    let b = std.bytes.Bytes.with_capacity(RESPONSE_LEN)
+    let keys = write_response(i, d.peers[id].psk, private_key(d.random()), index, mut b)?
+    // Both sides started at once: the peer's initiation wins, ours is void.
+    d.end_offer(id)
+    d.on_received(id, from, msg.len, now)
+    d.peers[id].handshake_sent = now
+    d.add_session(id, keys, false, index, i.sender, now)
+    d.add_macs(id, mut b, now)
+    d.on_sent(id, now)
+    d.emit(id, b.into_vec())
+}
+
+priv fn Device.on_response(mut d: Device, from: std.sys.SocketAddr, msg: [u8], now: u64) fails { Refused } {
+    d.admit(from, msg, now)?
+    let .Some(.Offer { peer: id }) = d.slots.lookup(std.bytes.load_u32_le(msg, 8)) else { fail Refused {} }
+    let .Some(offer) = d.peers[id].offer else { fail Refused {} }
+    let keys = read_response(d.me, offer, d.peers[id].psk, msg)?
+    let index = d.peers[id].offer_index
+    d.end_offer(id)
+    d.on_received(id, from, msg.len, now)
+    d.add_session(id, keys, true, index, std.bytes.load_u32_le(msg, 4), now)
+    d.handshake_done(id, now)
+    d.keepalive(id, now)
+}
+
+/// The answer to one of our handshake messages when the peer is busy. The next message will carry the proof.
+priv fn Device.on_cookie(mut d: Device, msg: [u8], now: u64) fails { Refused } {
+    let .Some(slot) = d.slots.lookup(std.bytes.load_u32_le(msg, 4)) else { fail Refused {} }
+    let id = match slot { .Offer { peer } => peer, .Session { at } => d.sessions[at].peer }
+    let .Some(mac) = d.peers[id].last_mac else { fail Refused {} }
+    let plain = std.bytes.Bytes.with_capacity(16)
+    xopen(d.peers[id].cookie_key, msg[8..32], mac, msg[32..64], mut plain)?
+    let _ = std.slice.copy_bytes(mut d.peers[id].cookie, plain.view_of())
+    d.peers[id].cookie_at = now
+    d.peers[id].last_mac = .None
+}
+
+priv fn Device.on_transport(mut d: Device, from: std.sys.SocketAddr, msg: [u8], now: u64) fails { Refused } {
+    let .Some(.Session { at: k }) = d.slots.lookup(std.bytes.load_u32_le(msg, 4)) else { fail Refused {} }
+    let counter = std.bytes.load_u64_le(msg, 8)
+    if counter >= REJECT_AFTER_MESSAGES || now - std.num.min(now, d.sessions[k].born) >= REJECT_AFTER { fail Refused {} }
+    let plain = std.bytes.Bytes.with_capacity(msg.len - TRANSPORT_LEN)
+    open(d.sessions[k].keys.recv, nonce_of(counter), "", msg[16..msg.len], mut plain)?
+    if !d.sessions[k].replay.accept(counter) { fail Refused {} }
+    let id = d.sessions[k].peer
+    d.on_received(id, from, msg.len, now)
+    if d.peers[id].next == k {
+        // The initiator confirmed the keys: this is now the session to send with.
+        d.end_session(d.peers[id].previous)
+        d.peers[id].previous = d.peers[id].current
+        d.peers[id].current = k
+        d.peers[id].next = NO_KEY
+        d.handshake_done(id, now)
+        d.flush(id, now)
+    }
+    if d.sessions[k].initiator && !d.peers[id].last_minute && now - std.num.min(now, d.sessions[k].born) >= REJECT_AFTER - KEEPALIVE_TIMEOUT - REKEY_TIMEOUT {
+        d.peers[id].last_minute = true
+        d.initiate(id, false, now)
+    }
+    if plain.is_empty() { return }
+    if d.peers[id].keepalive_at == NEVER { d.peers[id].keepalive_at = now + KEEPALIVE_TIMEOUT } else { d.peers[id].another_keepalive = true }
+    let .Some(h) = header(plain.view_of()) else { fail Refused {} }
+    if d.routes.find(h.v6, plain.view_of()[h.src..h.src + h.width]) != .Some(id) { fail Refused {} }
+    plain.truncate(h.len)
+    d.out.push_back(.Packet { peer: id, bytes: plain.into_vec() })
+}
