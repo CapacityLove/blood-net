@@ -1,0 +1,148 @@
+/// Round-trip time (RFC 9002, 5), CUBIC (RFC 9438) and pacing.
+namespace quic
+
+const MS: u64 = 1_000_000
+const GRANULARITY: u64 = 1_000_000
+
+@derive(Copy)
+struct Rtt { latest: u64, smooth: u64, spread: u64, least: u64, sampled: bool }
+
+fn Rtt.new() -> Rtt { Rtt { latest: 0, smooth: 333 * MS, spread: 166 * MS + 500_000, least: 0, sampled: false } }
+
+fn Rtt.sample(mut r: Rtt, latest: u64, ack_delay: u64) {
+    r.latest = latest
+    if !r.sampled {
+        r.sampled = true
+        r.least = latest
+        r.smooth = latest
+        r.spread = latest / 2
+        return
+    }
+    r.least = std.num.min(r.least, latest)
+    let fair = if latest >= r.least + ack_delay { latest - ack_delay } else { latest }
+    let off = if r.smooth > fair { r.smooth - fair } else { fair - r.smooth }
+    r.spread = (3 * r.spread + off) / 4
+    r.smooth = (7 * r.smooth + fair) / 8
+}
+
+/// The probe timeout without the peer's ack delay.
+fn Rtt.pto(r: Rtt) -> u64 { r.smooth + std.num.max(4 * r.spread, GRANULARITY) }
+
+fn Rtt.loss_delay(r: Rtt) -> u64 { std.num.max(std.num.max(r.latest, r.smooth) * 9 / 8, GRANULARITY) }
+
+struct Window {
+    mtu: u64
+    size: u64
+    in_flight: u64
+    threshold: u64
+    /// Losses of packets sent before this moment belong to an episode already answered.
+    episode: u64
+    epoch: u64
+    peak: f64
+    reach: f64
+    reno: f64
+    /// What the last cut took away, and how many losses were behind it.
+    was_size: u64
+    was_threshold: u64
+    was_peak: f64
+    losses: u64
+    /// Pacing: bytes that may go out at once, and when that was counted.
+    credit: u64
+    counted: u64
+}
+
+fn Window.new(mtu: u64) -> Window {
+    let size = std.num.min(10 * mtu, std.num.max(2 * mtu, 14720))
+    Window { mtu, size, in_flight: 0, threshold: std.u64.MAX, episode: 0, epoch: 0, peak: 0.0, reach: 0.0, reno: 0.0, was_size: 0, was_threshold: 0, was_peak: 0.0, losses: 0, credit: 10 * mtu, counted: 0 }
+}
+
+fn cube_root(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let y = if x > 1.0 { x } else { 1.0 }
+    for _ in 0..60 {
+        let next = (2.0 * y + x / (y * y)) / 3.0
+        if next >= y { return y }
+        y = next
+    }
+    y
+}
+
+/// `limited` says whether the window, and not the application, held the sender back.
+fn Window.on_ack(mut w: Window, bytes: u64, sent_at: u64, now: u64, rtt: Rtt, limited: bool) {
+    if sent_at <= w.episode && w.episode != 0 { return }
+    if !limited { return }
+    if w.size < w.threshold { w.size += bytes; return }
+    let mtu = w.mtu.to_f64()
+    let have = w.size.to_f64() / mtu
+    if w.epoch == 0 {
+        w.epoch = now
+        if w.peak < have { w.peak = have }
+        w.reach = cube_root((w.peak - have) / 0.4)
+        w.reno = have
+    }
+    let t = (now - w.epoch + rtt.smooth).to_f64() / 1_000_000_000.0 - w.reach
+    let goal = w.peak + 0.4 * t * t * t
+    let acked = bytes.to_f64() / mtu
+    w.reno += (if w.reno < w.peak { 0.53 } else { 1.0 }) * acked / have
+    let top = if goal > have * 1.5 { have * 1.5 } else { goal }
+    let next = if top > have { have + (top - have) / have * acked } else { have + 0.01 * acked / have }
+    if w.reno > next { next = w.reno }
+    w.size = (next * mtu).to_u64()
+}
+
+fn Window.on_loss(mut w: Window, sent_at: u64, now: u64) {
+    if sent_at <= w.episode && w.episode != 0 { w.losses += 1; return }
+    w.losses = 1
+    w.was_size = w.size
+    w.was_threshold = w.threshold
+    w.was_peak = w.peak
+    w.episode = now
+    w.epoch = 0
+    let have = w.size.to_f64() / w.mtu.to_f64()
+    w.peak = if have < w.peak { have * 0.85 } else { have }
+    w.size = std.num.max(w.size * 7 / 10, 2 * w.mtu)
+    w.threshold = w.size
+}
+
+/// One of the losses was none. When all of the last cut were, it is undone.
+fn Window.on_late(mut w: Window) {
+    if w.losses == 0 { return }
+    w.losses -= 1
+    if w.losses > 0 { return }
+    w.size = std.num.max(w.size, w.was_size)
+    w.threshold = w.was_threshold
+    w.peak = w.was_peak
+    w.epoch = 0
+}
+
+fn Window.collapse(mut w: Window) {
+    w.size = 2 * w.mtu
+    w.losses = 0
+    w.epoch = 0
+    w.episode = 0
+}
+
+/// Bytes per second.
+fn Window.rate(w: Window, rtt: Rtt) -> u64 {
+    let gain: u64 = if w.size < w.threshold { 200 } else { 125 }
+    let per_ms = w.size * gain / 100 * 1000 / std.num.max(rtt.smooth / 1000, 1)
+    std.num.max(per_ms * 1000, 1000)
+}
+
+fn Window.refill(mut w: Window, rtt: Rtt, now: u64) {
+    let rate = w.rate(rtt)
+    // Two milliseconds of data at once let a batch of packets leave in one system call.
+    let cap = std.num.max(10 * w.mtu, rate / 500)
+    let past = std.num.min(now - std.num.min(now, w.counted), 1_000_000_000)
+    let more = rate / 1000 * (past / 1000) / 1000
+    if more > 0 || w.credit >= cap {
+        w.credit = std.num.min(cap, w.credit + more)
+        w.counted = now
+    }
+}
+
+/// When a packet of `bytes` may leave.
+fn Window.ready_at(w: Window, rtt: Rtt, bytes: u64, now: u64) -> u64 {
+    if w.credit >= bytes { return now }
+    now + (bytes - w.credit) * 1_000_000 / std.num.max(w.rate(rtt) / 1000, 1) + 1000
+}

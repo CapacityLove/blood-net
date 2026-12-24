@@ -1,0 +1,1713 @@
+/// One QUIC connection, client or server. It does no I/O: datagrams, stream data and time come in through the methods,
+/// datagrams and events come out of `transmit` and `poll`.
+namespace quic
+
+/// What this side allows and offers.
+@derive(Copy)
+pub struct Config {
+    /// Silence after which the connection is dropped; 0 never.
+    pub idle_ms: u64 = 30000
+    /// Sends a ping after this much silence; 0 never.
+    pub keep_alive_ms: u64 = 0
+    /// Bytes the peer may have under way in the whole connection and in one stream.
+    pub window: u64 = 16777216
+    pub stream_window: u64 = 6291456
+    /// Bytes one stream holds for sending before `write` takes no more.
+    pub send_buffer: u64 = 4194304
+    /// Streams the peer may have open.
+    pub streams_bidi: u64 = 100
+    pub streams_uni: u64 = 100
+    pub datagrams: bool = true
+    /// The largest datagram to try once the path is known; 1200 turns the search off.
+    pub max_mtu: u64 = 1452
+}
+
+pub enum Event {
+    /// The handshake is complete: `alpn` and `peer_cert` answer.
+    Connected
+    /// The peer opened a stream.
+    Opened { id: u64 }
+    /// `read` has something, the end of the stream included.
+    Readable { id: u64 }
+    /// `write` took less than it was given, and now has room.
+    Writable { id: u64 }
+    /// The peer abandoned its half of the stream.
+    Reset { id: u64, code: u64 }
+    /// The peer does not want this side's half; it has been reset.
+    Stopped { id: u64, code: u64 }
+    Datagram { bytes: Vec<u8> }
+    /// `open` answers again.
+    MoreStreams { bidi: bool }
+    /// The peer, or this side after `migrate`, is on another address.
+    Moved { sock: u32, to: std.sys.SocketAddr }
+    /// The connection is over. `app` tells an application's code from a transport one.
+    Closed { app: bool, code: u64, reason: str }
+}
+
+/// What `transmit` wrote: `size` bytes per datagram, the last one perhaps shorter, for socket `sock`.
+@derive(Copy)
+pub struct Transmit { pub sock: u32, pub to: std.sys.SocketAddr, pub size: u64 }
+
+/// Counters since the start.
+@derive(Copy)
+pub struct Stats {
+    pub sent: u64 = 0
+    pub received: u64 = 0
+    pub lost: u64 = 0
+    /// Counted as lost, but only late.
+    pub spurious: u64 = 0
+    pub undecryptable: u64 = 0
+    pub key_updates: u64 = 0
+    pub rtt_ns: u64 = 0
+    pub window: u64 = 0
+    pub mtu: u64 = 0
+}
+
+/// What a packet carried and what to do about it when it is lost.
+@derive(Copy)
+enum Item {
+    Ack { largest: u64 }
+    Crypto { from: u64, to: u64 }
+    Stream { id: u64, from: u64, to: u64, fin: bool }
+    MaxData
+    MaxStreamData { id: u64 }
+    MaxStreams { bidi: bool }
+    NewCid { seq: u64 }
+    RetireCid { seq: u64 }
+    Reset { id: u64 }
+    Stop { id: u64 }
+    Done
+    Ping
+    Mtu { size: u64 }
+}
+
+/// `over`: acknowledged or given up; `lost`: given up, but an acknowledgement may still come.
+struct Sent { time: u64, size: u64, eliciting: bool, over: bool, lost: bool, items: Vec<Item> }
+
+/// A packet number space (RFC 9000, 12.3).
+struct Space {
+    read: Option<Keys>
+    write: Option<Keys>
+    /// Keys were here and are gone.
+    dropped: bool
+    next: u64
+    /// `sent[0]` has number `first`; numbers are never skipped.
+    first: u64
+    sent: Vec<Sent>
+    eliciting: u64
+    largest_acked: Option<u64>
+    last_eliciting: u64
+    loss_at: u64
+    crypto_out: SendBuf
+    crypto_in: RecvBuf
+    /// Received packet numbers; all below `floor` are forgotten.
+    got: Vec<Range>
+    floor: u64
+    largest_at: u64
+    /// Ack-eliciting packets since the last ACK sent, and when an ACK is due.
+    owed: u64
+    ack_at: u64
+    probes: u64
+    todo: Vec<Item>
+}
+
+@derive(Copy)
+struct Path {
+    sock: u32
+    to: std.sys.SocketAddr
+    validated: bool
+    received: u64
+    sent: u64
+    mtu: u64
+}
+
+/// An address being checked (RFC 9000, 8.2).
+struct Trial { sock: u32, to: std.sys.SocketAddr, cid: Cid, token: u64, tries: u64, next_at: u64, moving: bool, sent: u64, received: u64 }
+
+@derive(Copy)
+struct Reply { sock: u32, to: std.sys.SocketAddr, token: u64 }
+
+@derive(Copy)
+struct LocalCid { seq: u64, cid: Cid, token: [u8; 16] }
+
+@derive(Copy)
+struct PeerCid { seq: u64, cid: Cid, token: Option<[u8; 16]> }
+
+struct Stream {
+    id: u64
+    out: SendBuf
+    inp: RecvBuf
+    has_out: bool
+    has_in: bool
+    /// What the peer accepts, and what it was told this side accepts.
+    out_max: u64
+    in_max: u64
+    in_window: u64
+    queued: bool
+    wanting: bool
+    told: bool
+    reset: Option<u64>
+    /// Bytes to deliver before the reset (RESET_STREAM_AT).
+    keep: u64
+    reset_acked: bool
+    stop: Option<u64>
+    /// The peer's reset, waiting for the bytes it keeps.
+    cut: Option<(u64, u64)>
+    /// Nothing more comes in.
+    in_over: bool
+}
+
+@derive(Copy, Eq)
+enum Phase { Open, Closing, Draining, Closed }
+
+struct Late { space: u64, sock: u32, from: std.sys.SocketAddr, bytes: Vec<u8> }
+
+pub struct Conn {
+    client: bool
+    tls: vtls.QuicTls
+    config: Config
+    phase: Phase
+    seed: [u8; 32]
+    drawn: u64
+    reset_key: [u8; 32]
+    spaces: Vec<Space>
+    path: Path
+    before: Option<Path>
+    trial: Option<Trial>
+    replies: Vec<Reply>
+    original: Cid
+    retry_scid: Option<Cid>
+    token: Vec<u8>
+    /// The peer's first source connection ID.
+    peer_scid: Option<Cid>
+    locals: Vec<LocalCid>
+    next_local: u64
+    peers: Vec<PeerCid>
+    dcid: PeerCid
+    retired_below: u64
+    cids_changed: bool
+    peer: Params
+    has_params: bool
+    complete: bool
+    confirmed: bool
+    streams: Vec<Stream>
+    index: Map<u64, u64>
+    queue: std.VecDeque<u64>
+    starved: bool
+    /// Streams opened so far, and limits: [client bidi, server bidi, client uni, server uni].
+    opened: [u64; 4]
+    limits: [u64; 4]
+    blocked_open: [bool; 2]
+    sent_data: u64
+    peer_max_data: u64
+    got_data: u64
+    read_data: u64
+    my_max_data: u64
+    datagrams: std.VecDeque<Vec<u8>>
+    events: std.VecDeque<Event>
+    rtt: Rtt
+    window: Window
+    limited: bool
+    pto_count: u64
+    /// Numbers and time a packet may trail behind before it counts as lost.
+    reorder: u64
+    late_by: u64
+    pace_at: u64
+    activity: u64
+    asked: u64
+    // Key phases of 1-RTT packets.
+    bit: bool
+    turned_at: u64
+    write_from: u64
+    write_count: u64
+    read_from: u64
+    next_seal: Option<Seal>
+    next_read_secret: [u8; 48]
+    old_seal: Option<Seal>
+    mtu_try: u64
+    mtu_top: u64
+    mtu_fails: u64
+    mtu_out: bool
+    late: Vec<Late>
+    ending: Vec<u8>
+    end_app: bool
+    end_code: u64
+    end_reason: str
+    end_due: bool
+    end_at: u64
+    end_seen: u64
+    stats: Stats
+    plain: std.bytes.Bytes
+    head: std.bytes.Bytes
+}
+
+const NEVER: u64 = 18446744073709551615
+const MAX_ACK_DELAY: u64 = 25_000_000
+const MAX_LOCAL_CIDS: u64 = 4
+/// Packets under one key before this side turns it: well below AES-GCM's 2^23 (RFC 9001, 6.6).
+const TURN_AFTER: u64 = 4194304
+const MAX_DATAGRAMS: u64 = 1024
+const MAX_CRYPTO: u64 = 262144
+
+fn Space.new() -> Space {
+    Space {
+        read: .None, write: .None, dropped: false, next: 0, first: 0, sent: [], eliciting: 0, largest_acked: .None, last_eliciting: 0, loss_at: NEVER,
+        crypto_out: SendBuf.new(), crypto_in: RecvBuf.new(), got: [], floor: 0, largest_at: 0, owed: 0, ack_at: NEVER, probes: 0, todo: [],
+    }
+}
+
+/// Starts a connection from socket `sock` to `to`. `seed` must be fresh random bytes; `wall` is when certificates are judged.
+pub fn Conn.client(tls: vtls.Client, config: Config, seed: [u8; 32], sock: u32, to: std.sys.SocketAddr, now: u64, wall: std.time.Timestamp) -> Conn fails { vtls.QuicTlsFailed } {
+    let original = Cid.new(draw(seed, 1, 8).view_of())
+    let own = Cid.new(draw(seed, 2, CID_LEN).view_of())
+    let hs = tls.quic(seed32(draw(seed, 3, 32).view_of()), wall, params_of(config, own).encode())?
+    let c = Conn.start(true, move hs, config, seed, seed32(draw(seed, 4, 32).view_of()), sock, to, original, own, now)
+    c.path.validated = true
+    let (mine, theirs) = initial_keys(original)
+    c.spaces[0].write = .Some(mine)
+    c.spaces[0].read = .Some(theirs)
+    c.pull()
+    c
+}
+
+/// A server's side of a connection whose first Initial was sent to `original`. `Router` makes these.
+fn Conn.server(tls: vtls.TlsServer, config: Config, seed: [u8; 32], reset_key: [u8; 32], sock: u32, to: std.sys.SocketAddr, first: Cid, original: Cid, scid: Cid, retried: bool, now: u64, wall: std.time.Timestamp) -> Conn {
+    let own = Cid.new(draw(seed, 2, CID_LEN).view_of())
+    let p = params_of(config, own)
+    p.original_dcid = .Some(original)
+    p.reset_token = .Some(reset_token(reset_key, own))
+    if retried { p.retry_scid = .Some(first) }
+    let hs = tls.quic(seed32(draw(seed, 3, 32).view_of()), wall, p.encode())
+    let c = Conn.start(false, move hs, config, seed, reset_key, sock, to, first, own, now)
+    c.path.validated = retried
+    c.dcid = PeerCid { seq: 0, cid: scid, token: .None }
+    let (theirs, mine) = initial_keys(first)
+    c.spaces[0].write = .Some(mine)
+    c.spaces[0].read = .Some(theirs)
+    c
+}
+
+fn params_of(config: Config, own: Cid) -> Params {
+    Params {
+        max_idle_ms: config.idle_ms, max_data: config.window, max_stream_data_bidi_local: config.stream_window,
+        max_stream_data_bidi_remote: config.stream_window, max_stream_data_uni: config.stream_window, max_streams_bidi: config.streams_bidi,
+        max_streams_uni: config.streams_uni, active_cid_limit: 4, initial_scid: .Some(own), max_datagram: if config.datagrams { 65535 } else { 0 }, reset_at: true,
+    }
+}
+
+fn Conn.start(client: bool, move tls: vtls.QuicTls, config: Config, seed: [u8; 32], reset_key: [u8; 32], sock: u32, to: std.sys.SocketAddr, original: Cid, own: Cid, now: u64) -> Conn {
+    let theirs: u64 = if client { 1 } else { 0 }
+    let limits: [u64; 4] = [0; 4]
+    limits[theirs] = config.streams_bidi
+    limits[2 + theirs] = config.streams_uni
+    Conn {
+        client, tls, config, phase: .Open, seed, drawn: 16, reset_key, spaces: [Space.new(), Space.new(), Space.new()],
+        path: Path { sock, to, validated: false, received: 0, sent: 0, mtu: MIN_DATAGRAM }, before: .None, trial: .None, replies: [],
+        original, retry_scid: .None, token: [], peer_scid: .None,
+        locals: [LocalCid { seq: 0, cid: own, token: reset_token(reset_key, own) }], next_local: 1,
+        peers: [], dcid: PeerCid { seq: 0, cid: original, token: .None }, retired_below: 0, cids_changed: true,
+        peer: Params {}, has_params: false, complete: false, confirmed: false,
+        streams: [], index: Map.new(), queue: std.VecDeque.new(), starved: false, opened: [0; 4], limits, blocked_open: [false; 2],
+        sent_data: 0, peer_max_data: 0, got_data: 0, read_data: 0, my_max_data: config.window,
+        datagrams: std.VecDeque.new(), events: std.VecDeque.new(), rtt: Rtt.new(), window: Window.new(MIN_DATAGRAM), limited: false, pto_count: 0, reorder: 3, late_by: 0, pace_at: NEVER,
+        activity: now, asked: now, bit: false, turned_at: 0, write_from: 0, write_count: 0, read_from: 0, next_seal: .None, next_read_secret: [0; 48], old_seal: .None,
+        mtu_try: 0, mtu_top: std.num.max(config.max_mtu, MIN_DATAGRAM), mtu_fails: 0, mtu_out: false, late: [],
+        ending: [], end_app: false, end_code: 0, end_reason: "", end_due: false, end_at: NEVER, end_seen: 0, stats: Stats {},
+        plain: std.bytes.Bytes.new(), head: std.bytes.Bytes.new(),
+    }
+}
+
+fn draw(seed: [u8; 32], n: u64, len: u64) -> Vec<u8> {
+    let info: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut info, 0, n)
+    let out = Vec.filled<u8>(len, 0)
+    vtls.hkdf_expand(vtls.HashAlg.Sha256, seed, info, mut Vec.slice_mut<u8>(mut out, 0, len))
+    out
+}
+
+fn seed32(b: [u8]) -> [u8; 32] {
+    let s: [u8; 32] = [0; 32]
+    for i in 0u64..32 { s[i] = b[i] }
+    s
+}
+
+fn Conn.random(mut c: Conn) -> u64 {
+    c.drawn += 1
+    std.bytes.load_u64_be(draw(c.seed, c.drawn, 8).view_of(), 0)
+}
+
+fn reset_token(key: [u8; 32], cid: Cid) -> [u8; 16] {
+    let mac: [u8; 32] = [0; 32]
+    vtls.hmac_into(vtls.HashAlg.Sha256, key, cid.bytes[0..cid.size()], mut mac)
+    let t: [u8; 16] = [0; 16]
+    for i in 0u64..16 { t[i] = mac[i] }
+    t
+}
+
+/// Wipes the keys and ends the value. Call `close` and send what `transmit` gives first, or the peer waits for a timeout.
+pub fn Conn.free(move c: Conn) {
+    for i in 0u64..3 { c.drop_keys(i) }
+    if std.mem.replace<Option<Seal>>(mut c.next_seal, .None) is .Some(k) { let old = k; old.wipe() }
+    if std.mem.replace<Option<Seal>>(mut c.old_seal, .None) is .Some(k) { let old = k; old.wipe() }
+    std.mem.volatile_zero(mut c.next_read_secret)
+    std.mem.volatile_zero(mut c.seed)
+    let Conn { tls, .. } = c
+    tls.free()
+}
+
+pub fn Conn.is_client(c: Conn) -> bool { c.client }
+pub fn Conn.is_connected(c: Conn) -> bool { c.complete && c.phase is .Open }
+/// Nothing more will come of this connection: `free` it.
+pub fn Conn.is_over(c: Conn) -> bool { c.phase is .Closed }
+pub fn Conn.remote(c: Conn) -> std.sys.SocketAddr { c.path.to }
+
+pub fn Conn.alpn(c: Conn) -> Option<str> { if c.tls.peer() is .Some(p) { p.alpn } else { .None } }
+/// The peer's leaf certificate, verified.
+pub fn Conn.peer_cert(c: Conn) -> Option<Vec<u8>> { if c.tls.peer() is .Some(p) { p.cert_der } else { .None } }
+
+pub fn Conn.stats(c: Conn) -> Stats {
+    let s = c.stats
+    s.rtt_ns = c.rtt.smooth
+    s.window = c.window.size
+    s.mtu = c.path.mtu
+    s
+}
+
+/// The connection IDs the peer may address this side by, and whether they changed since the last call.
+fn Conn.cids(mut c: Conn) -> Option<Vec<Cid>> {
+    if !c.cids_changed { return .None }
+    c.cids_changed = false
+    .Some([l.cid for l in c.locals])
+}
+
+pub fn Conn.poll(mut c: Conn) -> Option<Event> { c.events.pop_front() }
+
+// --- The handshake ---
+
+/// Takes what TLS has produced: messages, keys, the peer's parameters.
+fn Conn.pull(mut c: Conn) {
+    let hello = c.tls.take(.Initial)
+    if hello.len() > 0 { c.spaces[0].crypto_out.push(hello) }
+    let flight = c.tls.take(.Handshake)
+    if flight.len() > 0 { c.spaces[1].crypto_out.push(flight) }
+    if c.spaces[1].read is .None && !c.spaces[1].dropped && c.tls.handshake_secrets() is .Some(s) {
+        c.spaces[1].read = .Some(Keys.new(s.suite, if c.client { s.server } else { s.client }))
+        c.spaces[1].write = .Some(Keys.new(s.suite, if c.client { s.client } else { s.server }))
+    }
+    if c.spaces[2].read is .None && c.tls.application_secrets() is .Some(s) {
+        let read = if c.client { s.server } else { s.client }
+        c.spaces[2].read = .Some(Keys.new(s.suite, read))
+        c.spaces[2].write = .Some(Keys.new(s.suite, if c.client { s.client } else { s.server }))
+        c.prepare_turn(s.suite, read)
+    }
+}
+
+/// Keeps the keys of the peer's next phase ready, so that a key update costs no more time than any packet.
+fn Conn.prepare_turn(mut c: Conn, suite: vtls.CipherSuite, secret: [u8; 48]) {
+    c.next_read_secret = next_secret(suite, secret)
+    c.next_seal = .Some(quic_seal(suite, c.next_read_secret[0..suite.hash().len()]))
+}
+
+fn violation(why: str) -> Fault { Fault { code: PROTOCOL_VIOLATION, why: why.clone() } }
+
+fn Conn.take_params(mut c: Conn) fails { Fault } {
+    if c.has_params { return }
+    let .Some(raw) = c.tls.params() else { return }
+    let p = Params.decode(raw, c.client)?
+    if !same_cid(p.initial_scid, c.peer_scid) { fail bad_params("initial_source_connection_id") }
+    if c.client {
+        if !same_cid(p.original_dcid, .Some(c.original)) { fail bad_params("original_destination_connection_id") }
+        if !same_cid(p.retry_scid, c.retry_scid) { fail bad_params("retry_source_connection_id") }
+        c.dcid.token = p.reset_token
+    }
+    let ours: u64 = if c.client { 0 } else { 1 }
+    c.limits[ours] = p.max_streams_bidi
+    c.limits[2 + ours] = p.max_streams_uni
+    c.peer_max_data = p.max_data
+    c.mtu_top = std.num.min(c.mtu_top, p.max_udp_payload)
+    c.peer = move p
+    c.has_params = true
+    // More addresses for the peer to use when it moves.
+    let want = std.num.min(c.peer.active_cid_limit, MAX_LOCAL_CIDS)
+    while c.locals.len() < want { c.add_cid() }
+}
+
+fn same_cid(a: Option<Cid>, b: Option<Cid>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x.is(y.bytes[0..y.size()])
+        (.None, .None) => true
+        _ => false
+    }
+}
+
+fn Conn.add_cid(mut c: Conn) {
+    c.drawn += 1
+    let cid = Cid.new(draw(c.seed, c.drawn, CID_LEN).view_of())
+    c.locals.push(LocalCid { seq: c.next_local, cid, token: reset_token(c.reset_key, cid) })
+    c.spaces[2].todo.push(.NewCid { seq: c.next_local })
+    c.next_local += 1
+    c.cids_changed = true
+}
+
+fn Conn.drop_keys(mut c: Conn, i: u64) {
+    if c.spaces[i].dropped { return }
+    for p in c.spaces[i].sent { if !p.over { c.window.in_flight -= std.num.min(c.window.in_flight, p.size) } }
+    if std.mem.replace<Option<Keys>>(mut c.spaces[i].read, .None) is .Some(k) { let old = k; old.wipe() }
+    if std.mem.replace<Option<Keys>>(mut c.spaces[i].write, .None) is .Some(k) { let old = k; old.wipe() }
+    c.spaces[i] = Space.new()
+    c.spaces[i].dropped = true
+    c.pto_count = 0
+}
+
+fn Conn.feed(mut c: Conn, i: u64, now: u64) fails { Fault } {
+    if i == 2 { return c.after_handshake()? }
+    let n = c.spaces[i].crypto_in.ready()
+    if n == 0 { return }
+    let data = std.bytes.Bytes.new()
+    let _ = c.spaces[i].crypto_in.read(n, mut data)
+    try { c.tls.feed(if i == 0 { .Initial } else { .Handshake }, data.view_of())? } catch {
+        vtls.QuicTlsFailed { alert, .. } => {
+            c.pull()
+            fail Fault { code: CRYPTO_ERROR + alert.to_u64(), why: "TLS handshake failed" }
+        }
+    }
+    c.pull()
+    c.take_params()?
+    if !c.complete && c.tls.peer() is .Some(_) {
+        if !c.has_params { fail Fault { code: CRYPTO_ERROR + 109, why: "no transport parameters" } }
+        c.complete = true
+        c.events.push_back(.Connected)
+        if !c.client {
+            c.spaces[2].todo.push(.Done)
+            c.confirm(now)
+        }
+    }
+}
+
+fn Conn.confirm(mut c: Conn, now: u64) {
+    if c.confirmed { return }
+    c.confirmed = true
+    c.drop_keys(1)
+    if c.path.mtu < c.mtu_top { c.mtu_try = std.num.min(c.mtu_top, 1350) }
+    c.asked = now
+}
+
+/// Only session tickets come after the handshake, and this side does not resume sessions.
+fn Conn.after_handshake(mut c: Conn) fails { Fault } {
+    let n = c.spaces[2].crypto_in.ready()
+    if n < 4 { return }
+    let at = c.spaces[2].crypto_in.head
+    let kind = c.spaces[2].crypto_in.buf.byte(at)
+    if kind != 4 { fail Fault { code: CRYPTO_ERROR + 10, why: "unexpected TLS message" } }
+    let len = 4 + std.bytes.load_u24_be(c.spaces[2].crypto_in.buf.view_of(), at + 1).to_u64()
+    if n < len { return }
+    let skipped = std.bytes.Bytes.new()
+    let _ = c.spaces[2].crypto_in.read(len, mut skipped)
+    c.after_handshake()?
+}
+
+// --- Receiving ---
+
+/// Takes a datagram that came to socket `sock`.
+pub fn Conn.datagram(mut c: Conn, sock: u32, from: std.sys.SocketAddr, bytes: [u8], now: u64) {
+    if c.phase is .Closed | .Draining { return }
+    c.stats.received += 1
+    let here = sock == c.path.sock && from == c.path.to
+    if here { c.path.received += bytes.len }
+    let at: u64 = 0
+    while at < bytes.len {
+        let n = c.packet(sock, from, bytes[at..bytes.len], now)
+        if n == 0 { break }
+        at += n
+        if c.phase is .Closed | .Draining { return }
+    }
+    if at == 0 && bytes.len >= 21 && c.is_reset(bytes[bytes.len - 16..bytes.len]) {
+        c.over(false, NO_ERROR, "stateless reset", now)
+        c.phase = .Draining
+        return
+    }
+    // What came before its keys.
+    if c.late.len() > 0 && (c.spaces[1].read is .Some(_) || c.complete) {
+        let old = std.mem.take(mut c.late)
+        for l in old {
+            let ready = if l.space == 2 { c.complete } else { c.spaces[l.space].read is .Some(_) }
+            if ready { let _ = c.packet(l.sock, l.from, l.bytes, now) } else if !c.spaces[l.space].dropped { c.late.push(l.clone()) }
+        }
+    }
+}
+
+fn Conn.is_reset(c: Conn, tail: [u8]) -> bool {
+    if c.dcid.token is .Some(t) && std.crypto.ct_eq(t, tail) { return true }
+    for p in c.peers { if p.token is .Some(t) && std.crypto.ct_eq(t, tail) { return true } }
+    false
+}
+
+fn Conn.is_mine(c: Conn, cid: [u8]) -> bool {
+    for l in c.locals { if l.cid.is(cid) { return true } }
+    !c.client && c.original.is(cid)
+}
+
+/// Takes the packet at the front and answers its length, 0 when nothing after it can be read.
+fn Conn.packet(mut c: Conn, sock: u32, from: std.sys.SocketAddr, src: [u8], now: u64) -> u64 {
+    if src.len < 21 { return 0 }
+    if src[0] & 0x80 == 0 {
+        if !c.is_mine(src[1..1 + CID_LEN]) { return 0 }
+        c.protected(2, sock, from, src, 1 + CID_LEN, now)
+        return if c.stats.undecryptable > 0 && c.spaces[2].got.is_empty() { 0 } else { src.len }
+    }
+    let r = Cursor { at: 5, end: src.len }
+    let version = std.bytes.load_u32_be(src, 1)
+    let (dcid, scid) = try {
+        let dl = r.byte(src)?.to_u64()
+        if dl > 20 { return 0 }
+        let d = r.take(dl)?
+        let sl = r.byte(src)?.to_u64()
+        if sl > 20 { return 0 }
+        let s = r.take(sl)?
+        (Range { from: d, to: d + dl }, Range { from: s, to: s + sl })
+    } catch { Fault { .. } => return 0 }
+    if !c.is_mine(src[dcid.from..dcid.to]) { return 0 }
+    if version == 0 { c.on_versions(src[r.at..src.len], now); return 0 }
+    if version != VERSION { return 0 }
+    let kind = (src[0] >> 4) & 3
+    if kind == 3 { c.on_retry(src, Cid.new(src[scid.from..scid.to]), r.at, now); return 0 }
+    let len = try {
+        if kind == 0 {
+            let n = r.num(src)?
+            // A server never sends a token.
+            if c.client && n != 0 { return 0 }
+            let _ = r.take(n)?
+        }
+        let n = r.num(src)?
+        if n > r.left() { return 0 }
+        n
+    } catch { Fault { .. } => return 0 }
+    let end = r.at + len
+    // 0-RTT is never accepted, so it is skipped.
+    if kind == 1 { return end }
+    let i: u64 = if kind == 0 { 0 } else { 1 }
+    if c.peer_scid is .Some(s) && !s.is(src[scid.from..scid.to]) { return end }
+    // The packet that starts it all may bring the parameters which this ID is checked against.
+    let first = c.peer_scid is .None
+    let theirs = Cid.new(src[scid.from..scid.to])
+    if first { c.peer_scid = .Some(theirs) }
+    c.protected(i, sock, from, src[0..end], r.at, now)
+    if first {
+        if c.spaces[i].got.is_empty() && !c.spaces[i].dropped { c.peer_scid = .None } else if c.dcid.seq == 0 { c.dcid.cid = theirs }
+    }
+    end
+}
+
+/// Version negotiation (RFC 9000, 6.2): this side only speaks version 1.
+fn Conn.on_versions(mut c: Conn, list: [u8], now: u64) {
+    if !c.client || c.peer_scid is .Some(_) || c.spaces[0].largest_acked is .Some(_) { return }
+    let i: u64 = 0
+    while i + 4 <= list.len {
+        if std.bytes.load_u32_be(list, i) == VERSION { return }
+        i += 4
+    }
+    c.over(false, NO_ERROR, "the server does not speak QUIC version 1", now)
+    c.phase = .Closed
+}
+
+fn Conn.on_retry(mut c: Conn, src: [u8], scid: Cid, at: u64, now: u64) {
+    if !c.client || c.retry_scid is .Some(_) || c.peer_scid is .Some(_) || src.len < at + 17 { return }
+    let tag = src[src.len - 16..src.len]
+    if !std.crypto.ct_eq(retry_tag(c.original, src[0..src.len - 16]), tag) { return }
+    c.token = std.slice.to_vec(src[at..src.len - 16])
+    c.retry_scid = .Some(scid)
+    c.dcid.cid = scid
+    let (mine, theirs) = initial_keys(scid)
+    c.spaces[0].write = .Some(mine)
+    c.spaces[0].read = .Some(theirs)
+    // The same ClientHello again; packet numbers go on (17.2.5.3).
+    let end = c.spaces[0].crypto_out.end()
+    c.spaces[0].crypto_out.on_lost(0, end, false)
+    for i in 0..c.spaces[0].sent.len() { c.spaces[0].sent[i].over = true }
+    c.spaces[0].eliciting = 0
+    c.window.in_flight = 0
+    c.pto_count = 0
+    c.pace_at = now
+}
+
+/// Removes the protection of one packet and acts on its frames. `at` is where the packet number starts.
+fn Conn.protected(mut c: Conn, i: u64, sock: u32, from: std.sys.SocketAddr, src: [u8], at: u64, now: u64) {
+    if src.len < at + 20 { return }
+    if c.spaces[i].read is .None || (i == 2 && !c.complete) {
+        if !c.spaces[i].dropped && c.late.len() < 32 { c.late.push(Late { space: i, sock, from, bytes: std.slice.to_vec(src) }) }
+        return
+    }
+    let plain = std.mem.take(mut c.plain)
+    plain.clear()
+    let opened = c.unseal(i, src, at, mut plain, now)
+    if opened is .Some(pn) {
+        c.activity = now
+        if c.phase is .Closing {
+            // Answer again, ever more rarely.
+            c.end_seen += 1
+            if c.end_seen & (c.end_seen - 1) == 0 { c.end_due = true }
+            c.look_for_close(plain.view_of(), now)
+        } else {
+            try { c.frames(i, sock, from, plain.view_of(), pn, now)? } catch { Fault { code, why } => c.fail_with(code, why, now) }
+        }
+    } else {
+        c.stats.undecryptable += 1
+    }
+    c.plain = move plain
+}
+
+fn Conn.unseal(mut c: Conn, i: u64, src: [u8], at: u64, mut plain: std.bytes.Bytes, now: u64) -> Option<u64> {
+    let .Some(keys) = c.spaces[i].read else { return .None }
+    let mask = keys.mask.of(src[at + 4..at + 20])
+    let first = src[0] ^ (mask[0] & (if i == 2 { 0x1f } else { 0x0f }))
+    let n = (first & 3).to_u64() + 1
+    let head: [u8; 1500] = [0; 1500]
+    if at + n > head.len { return .None }
+    let _ = std.slice.copy_bytes(mut head[0..at + n], src[0..at + n])
+    head[0] = first
+    let short: u64 = 0
+    for k in 0..n {
+        head[at + k] = head[at + k] ^ mask[1 + k]
+        short = short << 8 | head[at + k].to_u64()
+    }
+    let expected = if c.spaces[i].got.len() > 0 { c.spaces[i].got[c.spaces[i].got.len() - 1].to } else { c.spaces[i].floor }
+    let pn = full_number(expected, short, 8 * n)
+    let body = src[at + n..src.len]
+    let turn = false
+    let fine = if i == 2 && (first & 4 != 0) != c.bit {
+        if pn >= c.read_from && c.confirmed {
+            turn = true
+            if c.next_seal is .Some(s) { s.open(pn, head[0..at + n], body, mut plain) } else { false }
+        } else if c.old_seal is .Some(s) {
+            s.open(pn, head[0..at + n], body, mut plain)
+        } else { false }
+    } else { keys.seal.open(pn, head[0..at + n], body, mut plain) }
+    if !fine { return .None }
+    if turn { c.turn(pn, now) } else if i == 2 && (first & 4 != 0) == c.bit && pn < c.read_from { c.read_from = pn }
+    if pn < c.spaces[i].floor || ranges_has(c.spaces[i].got, pn) { return .None }
+    if first & (if i == 2 { 0x18 } else { 0x0c }) != 0 { c.fail_with(PROTOCOL_VIOLATION, "reserved bits", now); return .None }
+    if plain.is_empty() { c.fail_with(PROTOCOL_VIOLATION, "empty packet", now); return .None }
+    .Some(pn)
+}
+
+/// RFC 9000, A.3.
+fn full_number(expected: u64, short: u64, bits: u64) -> u64 {
+    let win = 1u64 << bits
+    let half = win / 2
+    let guess = (expected & ~(win - 1)) | short
+    if guess + half <= expected && guess < MAX_VARINT - win { return guess + win }
+    if guess > expected + half && guess >= win { return guess - win }
+    guess
+}
+
+/// The peer moved to the next key phase with packet `pn`; `NEVER` when this side did.
+fn Conn.turn(mut c: Conn, pn: u64, now: u64) {
+    let .Some(read) = c.spaces[2].read else { return }
+    let suite = read.suite
+    let secret = c.next_read_secret
+    let mask = Mask { chacha: read.mask.chacha, key: read.mask.key, planes: CtrPlanes { keys: read.mask.planes.keys, last: read.mask.planes.last } }
+    let fresh = quic_seal(suite, secret[0..suite.hash().len()])
+    let old = std.mem.replace<Option<Keys>>(mut c.spaces[2].read, .Some(Keys { suite, secret, seal: fresh, mask }))
+    if old is .Some(k) { c.old_seal = .Some(quic_seal(suite, k.secret[0..suite.hash().len()])) }
+    c.read_from = pn
+    c.prepare_turn(suite, secret)
+    if c.spaces[2].write is .Some(w) {
+        let next = next_secret(suite, w.secret)
+        let keep = Mask { chacha: w.mask.chacha, key: w.mask.key, planes: CtrPlanes { keys: w.mask.planes.keys, last: w.mask.planes.last } }
+        c.spaces[2].write = .Some(Keys { suite, secret: next, seal: quic_seal(suite, next[0..suite.hash().len()]), mask: keep })
+    }
+    c.bit = !c.bit
+    c.write_from = c.spaces[2].next
+    c.write_count = 0
+    c.turned_at = now
+    c.stats.key_updates += 1
+}
+
+/// Starts a key update. Answers false when the last one is not confirmed yet (RFC 9001, 6.1).
+pub fn Conn.update_keys(mut c: Conn, now: u64) -> bool {
+    if !c.confirmed || !(c.phase is .Open) { return false }
+    let .Some(acked) = c.spaces[2].largest_acked else { return false }
+    if acked < c.write_from { return false }
+    // Late packets under the keys before the last ones would be lost.
+    if c.read_from == NEVER || (c.turned_at > 0 && now < c.turned_at + 3 * c.rtt.pto()) { return false }
+    // The peer's first packet of the new phase is still to come.
+    c.turn(NEVER, now)
+    c.spaces[2].todo.push(.Ping)
+    true
+}
+
+fn Conn.look_for_close(mut c: Conn, src: [u8], now: u64) {
+    if src[0] == 0x1c || src[0] == 0x1d {
+        c.phase = .Draining
+        c.end_at = now + 3 * c.rtt.pto()
+    }
+}
+
+/// Acts on the frames of a packet (RFC 9000, 19).
+fn Conn.frames(mut c: Conn, i: u64, sock: u32, from: std.sys.SocketAddr, src: [u8], pn: u64, now: u64) fails { Fault } {
+    let r = Cursor { at: 0, end: src.len }
+    let eliciting = false
+    let probing = true
+    let crypto = false
+    while r.left() > 0 {
+        let kind = r.num(src)?
+        if i < 2 && !(kind <= 3 || kind == 6 || kind == 0x1c) { fail violation("frame not allowed in the handshake") }
+        if kind != 2 && kind != 3 && kind != 0x1c && kind != 0x1d && kind != 0 { eliciting = true }
+        if !(kind == 0 || kind == 0x18 || kind == 0x1a || kind == 0x1b) { probing = false }
+        match kind {
+            0 => while r.at < r.end && src[r.at] == 0 { r.at += 1 }
+            1 => ()
+            2 | 3 => c.on_ack_frame(i, mut r, src, kind == 3, now)?
+            4 => {
+                let id = r.num(src)?
+                let code = r.num(src)?
+                let size = r.num(src)?
+                c.on_reset(id, code, size, 0)?
+            }
+            0x24 => {
+                let id = r.num(src)?
+                let code = r.num(src)?
+                let size = r.num(src)?
+                let keep = r.num(src)?
+                if keep > size { fail broken("RESET_STREAM_AT") }
+                c.on_reset(id, code, size, keep)?
+            }
+            5 => {
+                let id = r.num(src)?
+                let code = r.num(src)?
+                c.on_stop(id, code)?
+            }
+            6 => {
+                let at = r.num(src)?
+                let n = r.num(src)?
+                let from_at = r.take(n)?
+                if at + n > c.spaces[i].crypto_in.top + MAX_CRYPTO { fail Fault { code: CRYPTO_BUFFER_EXCEEDED, why: "too much CRYPTO data" } }
+                c.spaces[i].crypto_in.take(at, src[from_at..from_at + n])?
+                crypto = true
+            }
+            7 => {
+                if !c.client { fail violation("NEW_TOKEN from a client") }
+                let n = r.num(src)?
+                if n == 0 { fail broken("empty token") }
+                // Resumption is not supported, so the token has no use.
+                let _ = r.take(n)?
+            }
+            k if k >= 8 && k <= 15 => {
+                let id = r.num(src)?
+                let at = if kind & 4 != 0 { r.num(src)? } else { 0 }
+                let n = if kind & 2 != 0 { r.num(src)? } else { r.left() }
+                let from_at = r.take(n)?
+                if at + n > MAX_VARINT { fail broken("stream too long") }
+                c.on_stream(id, at, src[from_at..from_at + n], kind & 1 != 0)?
+            }
+            0x10 => {
+                let v = r.num(src)?
+                if v > c.peer_max_data {
+                    c.peer_max_data = v
+                    if c.starved { c.requeue_all() }
+                }
+            }
+            0x11 => {
+                let id = r.num(src)?
+                let v = r.num(src)?
+                if !c.sends(id) { fail Fault { code: STREAM_STATE_ERROR, why: "MAX_STREAM_DATA for a receive-only stream" } }
+                if c.find(id)? is .Some(s) && v > c.streams[s].out_max {
+                    c.streams[s].out_max = v
+                    c.enqueue(s)
+                }
+            }
+            0x12 | 0x13 => {
+                let v = r.num(src)?
+                if v > MAX_STREAMS { fail broken("too many streams") }
+                let k: u64 = (if kind == 0x13 { 2u64 } else { 0u64 }) + (if c.client { 0 } else { 1 })
+                if v > c.limits[k] {
+                    c.limits[k] = v
+                    let b: u64 = if kind == 0x13 { 1 } else { 0 }
+                    if c.blocked_open[b] {
+                        c.blocked_open[b] = false
+                        c.events.push_back(.MoreStreams { bidi: kind == 0x12 })
+                    }
+                }
+            }
+            0x14 => { let _ = r.num(src)? }
+            0x15 => {
+                let id = r.num(src)?
+                let _ = r.num(src)?
+                if !c.receives(id) { fail Fault { code: STREAM_STATE_ERROR, why: "STREAM_DATA_BLOCKED for a send-only stream" } }
+                let _ = c.find(id)?
+            }
+            0x16 | 0x17 => { if r.num(src)? > MAX_STREAMS { fail broken("too many streams") } }
+            0x18 => c.on_new_cid(mut r, src)?
+            0x19 => {
+                let seq = r.num(src)?
+                if seq >= c.next_local { fail violation("retired an unknown connection ID") }
+                if c.locals.find_index({ l => l.seq == seq }) is .Some(k) {
+                    let _ = c.locals.try_remove(k)
+                    c.cids_changed = true
+                    c.add_cid()
+                }
+            }
+            0x1a => {
+                let at = r.take(8)?
+                if c.replies.len() < 8 { c.replies.push(Reply { sock, to: from, token: std.bytes.load_u64_be(src, at) }) }
+            }
+            0x1b => {
+                let at = r.take(8)?
+                c.on_path_response(std.bytes.load_u64_be(src, at), now)
+            }
+            0x1c | 0x1d => {
+                let code = r.num(src)?
+                if kind == 0x1c { let _ = r.num(src)? }
+                let n = r.num(src)?
+                let at = r.take(n)?
+                let why = std.text.from_utf8_lossy(std.slice.to_vec(src[at..at + n]))
+                c.over(kind == 0x1d, code, why, now)
+                c.phase = .Draining
+                return
+            }
+            0x1e => {
+                if !c.client { fail violation("HANDSHAKE_DONE from a client") }
+                if !c.complete { fail violation("HANDSHAKE_DONE before the handshake is complete") }
+                c.confirm(now)
+            }
+            0x30 | 0x31 => {
+                let n = if kind == 0x31 { r.num(src)? } else { r.left() }
+                let at = r.take(n)?
+                if !c.config.datagrams { fail violation("DATAGRAM was not offered") }
+                if c.events.len() < 65536 { c.events.push_back(.Datagram { bytes: std.slice.to_vec(src[at..at + n]) }) }
+            }
+            _ => fail broken("unknown frame")
+        }
+        if !(c.phase is .Open) { return }
+    }
+    c.note(i, pn, eliciting, now)
+    if crypto { c.feed(i, now)? }
+    if i == 1 && !c.client && !c.spaces[0].dropped {
+        // The client has the Handshake keys, so its address is real too (RFC 9000, 8.1).
+        c.path.validated = true
+        c.drop_keys(0)
+    }
+    if i == 2 && !(sock == c.path.sock && from == c.path.to) && !probing && c.spaces[2].got[c.spaces[2].got.len() - 1].to == pn + 1 { c.moved(sock, from, src.len, now) }
+}
+
+/// Records a packet number and decides when to acknowledge (RFC 9000, 13.2).
+fn Conn.note(mut c: Conn, i: u64, pn: u64, eliciting: bool, now: u64) {
+    let got_len = c.spaces[i].got.len()
+    let next = if got_len > 0 { c.spaces[i].got[got_len - 1].to } else { c.spaces[i].floor }
+    ranges_add(mut c.spaces[i].got, pn, pn + 1)
+    if pn >= next { c.spaces[i].largest_at = now }
+    if c.spaces[i].got.len() > 256 {
+        c.spaces[i].floor = c.spaces[i].got[0].to
+        let _ = c.spaces[i].got.try_remove(0)
+    }
+    if !eliciting { return }
+    c.spaces[i].owed += 1
+    if i < 2 || c.spaces[i].owed >= 2 || pn != next || !c.confirmed {
+        c.spaces[i].ack_at = now
+    } else if c.spaces[i].ack_at == NEVER {
+        c.spaces[i].ack_at = now + MAX_ACK_DELAY
+    }
+}
+
+fn Conn.on_new_cid(mut c: Conn, mut r: Cursor, src: [u8]) fails { Fault } {
+    let seq = r.num(src)?
+    let below = r.num(src)?
+    let n = r.byte(src)?.to_u64()
+    if n < 1 || n > 20 || below > seq { fail broken("NEW_CONNECTION_ID") }
+    let at = r.take(n)?
+    let t = r.take(16)?
+    if c.dcid.cid.size() == 0 { fail violation("connection IDs are not in use") }
+    let token: [u8; 16] = [0; 16]
+    for k in 0u64..16 { token[k] = src[t + k] }
+    let cid = Cid.new(src[at..at + n])
+    if c.dcid.seq == seq || c.peers.any({ p => p.seq == seq }) {
+        return
+    }
+    if seq < c.retired_below {
+        c.spaces[2].todo.push(.RetireCid { seq })
+        return
+    }
+    c.peers.push(PeerCid { seq, cid, token: .Some(token) })
+    if below > c.retired_below {
+        c.retired_below = below
+        let old = c.peers.clone()
+        c.peers = [p for p in old if p.seq >= below]
+        for p in old { if p.seq < below { c.spaces[2].todo.push(.RetireCid { seq: p.seq }) } }
+        if c.dcid.seq < below { c.next_cid() }
+    }
+    if c.peers.len() + 1 > 4 { fail Fault { code: CONNECTION_ID_LIMIT_ERROR, why: "too many connection IDs" } }
+}
+
+/// Addresses the peer by another of its connection IDs and retires the one in use.
+fn Conn.next_cid(mut c: Conn) {
+    if c.peers.is_empty() { return }
+    c.spaces[2].todo.push(.RetireCid { seq: c.dcid.seq })
+    c.dcid = c.peers[0]
+    let _ = c.peers.try_remove(0)
+}
+
+// --- Paths ---
+
+/// The peer's packets come from another address (RFC 9000, 9.3).
+fn Conn.moved(mut c: Conn, sock: u32, from: std.sys.SocketAddr, size: u64, now: u64) {
+    if c.client || !c.confirmed { return }
+    let same_host = from.ip() == c.path.to.ip()
+    let old = std.mem.replace<Path>(mut c.path, Path { sock, to: from, validated: false, received: size + 40, sent: 0, mtu: MIN_DATAGRAM })
+    if old.validated { c.before = .Some(old) }
+    if !same_host {
+        c.next_cid()
+        c.window = Window.new(MIN_DATAGRAM)
+        c.window.in_flight = [if p.over { 0u64 } else { p.size } for p in c.spaces[2].sent].fold(0u64) { a, b => a + b }
+        c.rtt = Rtt.new()
+    }
+    c.window.mtu = MIN_DATAGRAM
+    c.mtu_try = 0
+    c.mtu_out = false
+    let token = c.random()
+    c.trial = .Some(Trial { sock, to: from, cid: c.dcid.cid, token, tries: 0, next_at: now, moving: false, sent: 0, received: 0 })
+}
+
+/// Moves a client to socket `sock`, once the path from there works; `Moved` says so. Answers false when the server
+/// forbids it, gave no spare connection ID, or the handshake is not over.
+pub fn Conn.migrate(mut c: Conn, sock: u32, now: u64) -> bool {
+    if !c.client || !c.confirmed || c.peer.no_migration || c.peers.is_empty() || c.trial is .Some(_) { return false }
+    let token = c.random()
+    let spare = c.peers[0]
+    c.trial = .Some(Trial { sock, to: c.path.to, cid: spare.cid, token, tries: 0, next_at: now, moving: true, sent: 0, received: 0 })
+    true
+}
+
+fn Conn.on_path_response(mut c: Conn, token: u64, now: u64) {
+    let .Some(t) = c.trial else { return }
+    if t.token != token { return }
+    if t.moving {
+        c.next_cid()
+        c.path = Path { sock: t.sock, to: t.to, validated: true, received: 0, sent: 0, mtu: MIN_DATAGRAM }
+        c.window = Window.new(MIN_DATAGRAM)
+        c.window.in_flight = [if p.over { 0u64 } else { p.size } for p in c.spaces[2].sent].fold(0u64) { a, b => a + b }
+        c.rtt = Rtt.new()
+        c.spaces[2].todo.push(.Ping)
+    } else {
+        c.path.validated = true
+        c.before = .None
+    }
+    c.events.push_back(.Moved { sock: t.sock, to: t.to })
+    c.trial = .None
+    if c.path.mtu < c.mtu_top { c.mtu_try = std.num.min(c.mtu_top, 1350) }
+    c.mtu_fails = 0
+    c.asked = now
+}
+
+fn Conn.trial_wake(mut c: Conn, now: u64) {
+    let .Some(t) = c.trial else { return }
+    if t.next_at > now || t.tries < 6 { return }
+    // Nobody answers there.
+    let moving = t.moving
+    c.trial = .None
+    if !moving && c.before is .Some(_) {
+        if std.mem.replace<Option<Path>>(mut c.before, .None) is .Some(p) { c.path = p }
+        c.window.mtu = c.path.mtu
+    } else if !moving {
+        c.over(false, NO_ERROR, "the peer's new address does not answer", now)
+        c.phase = .Closed
+    }
+}
+
+// --- Closing ---
+
+fn Conn.over(mut c: Conn, app: bool, code: u64, why: str, now: u64) {
+    c.events.push_back(.Closed { app, code, reason: why.clone() })
+    c.end_at = now + 3 * std.num.max(c.rtt.pto(), 10 * MS)
+}
+
+fn Conn.fail_with(mut c: Conn, code: u64, why: str, now: u64) {
+    if !(c.phase is .Open) { return }
+    c.over(false, code, why, now)
+    c.end_app = false
+    c.end_code = code
+    c.end_reason = why.clone()
+    c.end_due = true
+    c.phase = .Closing
+}
+
+/// Ends the connection with an application's code. Send what `transmit` gives afterwards.
+pub fn Conn.close(mut c: Conn, code: u64, why: str, now: u64) {
+    if !(c.phase is .Open) { return }
+    c.over(true, code, why, now)
+    c.end_app = true
+    c.end_code = code
+    c.end_reason = why.clone()
+    c.end_due = true
+    c.phase = .Closing
+}
+
+// --- Time ---
+
+/// When `wake` or `transmit` must be called next at the latest; `std.u64.MAX` is never.
+pub fn Conn.wake_at(c: Conn) -> u64 {
+    if c.phase is .Closed { return NEVER }
+    if c.phase is .Closing | .Draining { return c.end_at }
+    let at = std.num.min(c.idle_at(), c.pace_at)
+    for s in c.spaces { at = std.num.min(at, s.ack_at) }
+    at = std.num.min(at, c.recovery_at())
+    if c.trial is .Some(t) { at = std.num.min(at, t.next_at) }
+    if c.config.keep_alive_ms > 0 && c.confirmed { at = std.num.min(at, std.num.max(c.activity, c.asked) + c.config.keep_alive_ms * MS) }
+    at
+}
+
+fn Conn.idle_at(c: Conn) -> u64 {
+    let ours = c.config.idle_ms
+    let theirs = c.peer.max_idle_ms
+    let ms = if ours == 0 { theirs } else if theirs == 0 { ours } else { std.num.min(ours, theirs) }
+    if ms == 0 { return NEVER }
+    std.num.max(c.activity, c.asked) + std.num.max(ms * MS, 3 * c.rtt.pto())
+}
+
+fn Conn.recovery_at(c: Conn) -> u64 {
+    let loss = NEVER
+    for s in c.spaces { loss = std.num.min(loss, s.loss_at) }
+    if loss != NEVER { return loss }
+    if !c.path.validated && c.path.sent + MIN_DATAGRAM > 3 * c.path.received { return NEVER }
+    let base = c.rtt.pto()
+    let factor = 1u64 << std.num.min(c.pto_count, 10)
+    let at = NEVER
+    for i in 0u64..3 {
+        if c.spaces[i].eliciting == 0 { continue }
+        if i == 2 && !c.confirmed && c.spaces[1].eliciting > 0 { continue }
+        let wait = if i == 2 { base + c.peer.max_ack_delay_ms * MS } else { base }
+        at = std.num.min(at, c.spaces[i].last_eliciting + wait * factor)
+    }
+    // A client keeps asking until the server knows its address is real (RFC 9002, 6.2.2.1).
+    if at == NEVER && c.client && !c.confirmed && !c.spaces[1].dropped && c.spaces[1].largest_acked is .None { at = c.asked + base * factor }
+    at
+}
+
+/// Runs the timers that are due.
+pub fn Conn.wake(mut c: Conn, now: u64) {
+    if c.phase is .Closed { return }
+    if c.phase is .Closing | .Draining {
+        if now >= c.end_at { c.phase = .Closed }
+        return
+    }
+    if now >= c.idle_at() {
+        c.over(false, NO_ERROR, "idle timeout", now)
+        c.phase = .Closed
+        return
+    }
+    if c.pace_at <= now { c.pace_at = NEVER }
+    c.trial_wake(now)
+    if c.config.keep_alive_ms > 0 && c.confirmed && now >= std.num.max(c.activity, c.asked) + c.config.keep_alive_ms * MS {
+        c.spaces[2].todo.push(.Ping)
+        c.asked = now
+    }
+    if now < c.recovery_at() { return }
+    for i in 0u64..3 {
+        if c.spaces[i].loss_at <= now {
+            c.find_lost(i, now)
+            return
+        }
+    }
+    c.pto_count += 1
+    c.asked = std.num.max(c.asked, c.activity)
+    // The first space with something unanswered probes; the others follow in the same datagram.
+    let any = false
+    for i in 0u64..3 {
+        if c.spaces[i].dropped || c.spaces[i].write is .None { continue }
+        if c.spaces[i].eliciting == 0 { continue }
+        if i == 2 && !c.confirmed && any { continue }
+        any = true
+        c.probe(i)
+    }
+    if !any {
+        let i: u64 = if c.spaces[1].write is .Some(_) { 1 } else { 0 }
+        c.spaces[i].probes = 1
+        c.spaces[i].last_eliciting = now
+        c.asked = now
+    }
+}
+
+/// Sends the oldest unanswered data again without calling it lost.
+fn Conn.probe(mut c: Conn, i: u64) {
+    c.spaces[i].probes = 2
+    let left: u64 = 2
+    let again: Vec<Item> = []
+    for p in c.spaces[i].sent {
+        if p.over || !p.eliciting { continue }
+        for x in p.items { again.push(x) }
+        left -= 1
+        if left == 0 { break }
+    }
+    for x in again { c.lose(i, x) }
+}
+
+// --- Acknowledgements and loss (RFC 9002) ---
+
+fn Conn.on_ack_frame(mut c: Conn, i: u64, mut r: Cursor, src: [u8], ecn: bool, now: u64) fails { Fault } {
+    let largest = r.num(src)?
+    let delay = r.num(src)?
+    let count = r.num(src)?
+    let first = r.num(src)?
+    if largest >= c.spaces[i].next { fail violation("acknowledged a packet never sent") }
+    if first > largest { fail broken("ACK range") }
+    let newest: Option<Sent> = .None
+    // The window grows only while it is what holds the sender back.
+    let held = c.window.in_flight
+    c.limited = held + 3 * c.window.mtu >= c.window.size || (c.window.size < c.window.threshold && held * 2 >= c.window.size)
+    let any = false
+    let hi = largest
+    let lo = largest - first
+    let n: u64 = 0
+    loop {
+        // Number by number, but only over packets still remembered.
+        let base = c.spaces[i].first
+        let from = std.num.max(lo, base)
+        let to = std.num.min(hi + 1, base + c.spaces[i].sent.len())
+        for pn in from..std.num.max(from, to) {
+            if c.spaces[i].sent[pn - base].over {
+                if c.spaces[i].sent[pn - base].lost {
+                    c.spaces[i].sent[pn - base].lost = false
+                    c.was_late(largest - pn, now - std.num.min(now, c.spaces[i].sent[pn - base].time))
+                }
+                continue
+            }
+            let p = std.mem.replace(mut c.spaces[i].sent[pn - base], Sent { time: 0, size: 0, eliciting: false, over: true, lost: false, items: [] })
+            any = true
+            c.acked(i, p, now)
+            if pn == largest { newest = .Some(p) }
+        }
+        if n == count { break }
+        n += 1
+        let gap = r.num(src)?
+        let len = r.num(src)?
+        if lo < gap + 2 || lo - gap - 2 < len { fail broken("ACK range") }
+        hi = lo - gap - 2
+        lo = hi - len
+    }
+    if ecn { for _ in 0..3 { let _ = r.num(src)? } }
+    if c.spaces[i].largest_acked is .Some(old) { if largest > old { c.spaces[i].largest_acked = .Some(largest) } } else { c.spaces[i].largest_acked = .Some(largest) }
+    if !any { return }
+    if newest is .Some(p) && p.eliciting {
+        let told = if i == 2 { std.num.min(delay, 1u64 << 40) * (1u64 << c.peer.ack_delay_exponent) * 1000 } else { 0 }
+        let cap = if c.confirmed { std.num.min(told, c.peer.max_ack_delay_ms * MS) } else { told }
+        c.rtt.sample(now - std.num.min(now, p.time), cap)
+    }
+    // An Initial ACK does not prove the address to a client's peer, so the client keeps its timer long (6.2.1).
+    if !(c.client && i == 0) { c.pto_count = 0 }
+    c.find_lost(i, now)
+}
+
+/// A packet given up has arrived after all, `behind` numbers and `took` nanoseconds late: be more patient from now on
+/// (RFC 9002, 6.1 allows it), and take back a window cut that had no other reason.
+fn Conn.was_late(mut c: Conn, behind: u64, took: u64) {
+    c.stats.spurious += 1
+    c.reorder = std.num.max(c.reorder, std.num.min(behind + 1, 64))
+    c.late_by = std.num.max(c.late_by, took)
+    c.window.on_late()
+}
+
+fn Conn.acked(mut c: Conn, i: u64, p: Sent, now: u64) {
+    if p.eliciting { c.spaces[i].eliciting -= std.num.min(c.spaces[i].eliciting, 1) }
+    c.window.in_flight -= std.num.min(c.window.in_flight, p.size)
+    let limited = c.limited
+    c.window.on_ack(p.size, p.time, now, c.rtt, limited)
+    for x in p.items {
+        match x {
+            .Ack { largest } => {
+                while c.spaces[i].got.len() > 1 && c.spaces[i].got[0].to <= largest {
+                    c.spaces[i].floor = c.spaces[i].got[0].to
+                    let _ = c.spaces[i].got.try_remove(0)
+                }
+                if c.spaces[i].got.len() > 0 && c.spaces[i].got[0].from <= largest && c.spaces[i].got[0].to > largest {
+                    c.spaces[i].floor = c.spaces[i].got[0].from
+                }
+            }
+            .Crypto { from, to } => c.spaces[i].crypto_out.on_ack(from, to, false)
+            .Stream { id, from, to, fin } => if c.index.lookup(id) is .Some(s) {
+                c.streams[s].out.on_ack(from, to, fin)
+                if c.streams[s].wanting && c.streams[s].out.end() - c.streams[s].out.base < c.config.send_buffer / 2 {
+                    c.streams[s].wanting = false
+                    c.events.push_back(.Writable { id })
+                }
+                c.maybe_forget(s)
+            }
+            .Reset { id } => if c.index.lookup(id) is .Some(s) {
+                c.streams[s].reset_acked = true
+                c.maybe_forget(s)
+            }
+            .Mtu { size } => {
+                c.mtu_out = false
+                c.mtu_fails = 0
+                if size > c.path.mtu {
+                    c.path.mtu = size
+                    c.window.mtu = size
+                }
+                c.mtu_try = if size < c.mtu_top { c.mtu_top } else { 0 }
+            }
+            _ => ()
+        }
+    }
+}
+
+fn Conn.find_lost(mut c: Conn, i: u64, now: u64) {
+    c.spaces[i].loss_at = NEVER
+    let .Some(largest) = c.spaces[i].largest_acked else { return }
+    let wait = std.num.max(c.rtt.loss_delay(), std.num.min(c.late_by * 9 / 8, 2 * c.rtt.smooth))
+    let base = c.spaces[i].first
+    let end = std.num.min(c.spaces[i].sent.len(), if largest >= base { largest - base } else { 0 })
+    let oldest: u64 = NEVER
+    let latest: u64 = 0
+    for k in 0..end {
+        if c.spaces[i].sent[k].over { continue }
+        let time = c.spaces[i].sent[k].time
+        if time + wait > now && largest - (base + k) < c.reorder {
+            c.spaces[i].loss_at = std.num.min(c.spaces[i].loss_at, time + wait)
+            continue
+        }
+        let p = std.mem.replace(mut c.spaces[i].sent[k], Sent { time, size: 0, eliciting: false, over: true, lost: true, items: [] })
+        c.window.in_flight -= std.num.min(c.window.in_flight, p.size)
+        if p.eliciting { c.spaces[i].eliciting -= std.num.min(c.spaces[i].eliciting, 1) }
+        let search = p.items.len() == 1 && p.items[0] is .Mtu(_)
+        for x in p.items { c.lose(i, x) }
+        if search { continue }
+        c.stats.lost += 1
+        if p.eliciting && c.rtt.sampled {
+            oldest = std.num.min(oldest, p.time)
+            latest = std.num.max(latest, p.time)
+        }
+        c.window.on_loss(p.time, now)
+    }
+    // Persistent congestion (RFC 9002, 7.6): everything over a long stretch is gone.
+    let long = 3 * (c.rtt.pto() + c.peer.max_ack_delay_ms * MS)
+    if oldest != NEVER && latest - oldest > long && c.pto_count >= 2 { c.window.collapse() }
+    let gone: u64 = 0
+    while gone < c.spaces[i].sent.len() && c.spaces[i].sent[gone].over && !(c.spaces[i].sent[gone].lost && c.spaces[i].sent[gone].time + 3 * c.rtt.smooth > now) { gone += 1 }
+    if gone >= 64 || gone == c.spaces[i].sent.len() {
+        c.spaces[i].sent.drop_front(gone)
+        c.spaces[i].first += gone
+    }
+}
+
+/// Puts what a lost packet carried back in line, unless it no longer matters.
+fn Conn.lose(mut c: Conn, i: u64, x: Item) {
+    match x {
+        .Crypto { from, to } => c.spaces[i].crypto_out.on_lost(from, to, false)
+        .Stream { id, from, to, fin } => if c.index.lookup(id) is .Some(s) {
+            if c.streams[s].reset is .Some(_) && from >= c.streams[s].keep { return }
+            c.streams[s].out.on_lost(from, to, fin)
+            c.enqueue(s)
+        }
+        .MaxStreamData { id } | .Reset { id } | .Stop { id } => if c.index.contains(id) { c.spaces[i].todo.push(x) }
+        .NewCid { seq } => if c.locals.any({ l => l.seq == seq }) { c.spaces[i].todo.push(x) }
+        .Mtu { size } => {
+            c.mtu_out = false
+            c.mtu_fails += 1
+            if c.mtu_fails >= 3 {
+                c.mtu_fails = 0
+                c.mtu_try = 0
+                if c.path.mtu < size { c.mtu_top = c.path.mtu }
+            }
+        }
+        .Ack { .. } | .Ping => ()
+        _ => c.spaces[i].todo.push(x)
+    }
+}
+
+// --- Sending ---
+
+/// Writes up to `max` datagrams for one destination to `out`: all of `size` bytes but perhaps the last, so that they
+/// can go out in one segmented send. Call it until it answers `None`, after every other call.
+pub fn Conn.transmit(mut c: Conn, now: u64, mut out: std.bytes.Bytes, max: u64) -> Option<Transmit> requires max > 0 {
+    if c.phase is .Closed | .Draining { return .None }
+    let start = out.len()
+    if c.phase is .Closing {
+        if !c.end_due { return .None }
+        c.end_due = false
+        c.write_close(mut out)
+        if out.len() == start { return .None }
+        return .Some(Transmit { sock: c.path.sock, to: c.path.to, size: out.len() - start })
+    }
+    if c.path_frames(now, mut out) is .Some(t) { return .Some(t) }
+    if c.mtu_try > c.path.mtu && !c.mtu_out && c.confirmed && c.trial is .None && c.window.in_flight + c.mtu_try <= c.window.size {
+        let d = Draft { space: 2, items: [.Mtu { size: c.mtu_try }], eliciting: true, payload: std.bytes.Bytes.new() }
+        d.payload.push_byte(1)
+        c.mtu_out = true
+        let size = c.mtu_try
+        c.seal(move d, size, now, mut out)
+        c.count_sent(1, size, now)
+        return .Some(Transmit { sock: c.path.sock, to: c.path.to, size })
+    }
+    c.window.refill(c.rtt, now)
+    let size: u64 = 0
+    let n: u64 = 0
+    while n < max {
+        let at = out.len()
+        c.build(now, mut out)
+        let got = out.len() - at
+        if got == 0 { break }
+        c.count_sent(1, got, now)
+        n += 1
+        if n == 1 { size = got }
+        if got < c.path.mtu || got != size { break }
+    }
+    if n == 0 { return .None }
+    .Some(Transmit { sock: c.path.sock, to: c.path.to, size })
+}
+
+fn Conn.count_sent(mut c: Conn, n: u64, bytes: u64, now: u64) {
+    c.stats.sent += n
+    c.path.sent += bytes
+    if c.asked < c.activity { c.asked = now }
+}
+
+/// One packet being filled.
+struct Draft { space: u64, items: Vec<Item>, eliciting: bool, payload: std.bytes.Bytes }
+
+fn Conn.number_len(c: Conn, i: u64) -> u64 {
+    let gap = c.spaces[i].next - (if c.spaces[i].largest_acked is .Some(a) { a } else { 0 })
+    if gap < 32768 { 2 } else if gap < 8388608 { 3 } else { 4 }
+}
+
+/// Bytes a packet of this space has around its payload.
+fn Conn.overhead(c: Conn, i: u64) -> u64 {
+    let base = c.dcid.cid.size() + c.number_len(i) + 16
+    match i {
+        0 => base + 7 + CID_LEN + 2 + num_len(c.token.len()) + c.token.len()
+        1 => base + 7 + CID_LEN + 2
+        _ => base + 1
+    }
+}
+
+/// Writes one datagram, or nothing.
+fn Conn.build(mut c: Conn, now: u64, mut out: std.bytes.Bytes) {
+    let room = c.path.mtu
+    if !c.path.validated {
+        let left = 3 * c.path.received - std.num.min(3 * c.path.received, c.path.sent)
+        if left < MIN_DATAGRAM { return }
+    }
+    let early = !c.spaces[0].dropped || !c.spaces[1].dropped
+    if !early {
+        let d = Draft { space: 2, items: [], eliciting: false, payload: std.mem.take(mut c.head) }
+        d.payload.clear()
+        c.fill(mut d, room - c.overhead(2), now)
+        if d.payload.is_empty() { c.head = d.payload; return }
+        c.seal(move d, 0, now, mut out)
+        return
+    }
+    let drafts: Vec<Draft> = []
+    let used: u64 = 0
+    let pad = false
+    for i in 0u64..3 {
+        if c.spaces[i].write is .None || c.spaces[i].dropped { continue }
+        let over = c.overhead(i)
+        if used + over + 64 > room { break }
+        let d = Draft { space: i, items: [], eliciting: false, payload: std.bytes.Bytes.new() }
+        c.fill(mut d, room - used - over, now)
+        if d.payload.is_empty() { continue }
+        if i == 0 && (c.client || d.eliciting) { pad = true }
+        used += over + d.payload.len()
+        drafts.push(move d)
+    }
+    if drafts.is_empty() { return }
+    let sent_handshake = false
+    let last = drafts.len() - 1
+    for k in 0..drafts.len() {
+        let d = std.mem.replace(mut drafts[k], Draft { space: 0, items: [], eliciting: false, payload: std.bytes.Bytes.new() })
+        if d.space == 1 { sent_handshake = true }
+        // The whole datagram counts, so the last packet takes the padding.
+        let grow = if k == last && pad && used < MIN_DATAGRAM { MIN_DATAGRAM - used + c.overhead(d.space) + d.payload.len() } else { 0 }
+        c.seal(move d, grow, now, mut out)
+    }
+    if c.client && sent_handshake && !c.spaces[0].dropped { c.drop_keys(0) }
+}
+
+/// Encrypts a draft into `out`. `grow` is the least size of the packet.
+fn Conn.seal(mut c: Conn, move d: Draft, grow: u64, now: u64, mut out: std.bytes.Bytes) {
+    let i = d.space
+    let pn = c.spaces[i].next
+    let n = c.number_len(i)
+    let over = c.overhead(i)
+    let want = std.num.max(4, if grow > over { grow - over } else { 0 })
+    while d.payload.len() + 16 <= want { d.payload.push_bytes([0u8; 16]) }
+    while d.payload.len() < want { d.payload.push_byte(0) }
+    let start = out.len()
+    let bits = (n - 1).to_u8()
+    if i == 2 {
+        out.push_byte(0x40 | (if c.bit { 4u8 } else { 0u8 }) | bits)
+        c.dcid.cid.push(mut out)
+    } else {
+        out.push_byte((if i == 0 { 0xc0u8 } else { 0xe0u8 }) | bits)
+        out.push_u32_be(VERSION)
+        out.push_byte(c.dcid.cid.len)
+        c.dcid.cid.push(mut out)
+        out.push_byte(c.locals[0].cid.len)
+        c.locals[0].cid.push(mut out)
+        if i == 0 {
+            push_num(mut out, c.token.len())
+            out.push_bytes(c.token)
+        }
+        out.push_u16_be((n + d.payload.len() + 16).to_u16() | 0x4000)
+    }
+    let at = out.len()
+    for k in 0..n { out.push_byte((pn >> (8 * (n - 1 - k)) & 0xff).to_u8()) }
+    let head: [u8; 1500] = [0; 1500]
+    let hn = out.len() - start
+    let _ = std.slice.copy_bytes(mut head[0..hn], out.view_range(start, out.len()))
+    let .Some(keys) = c.spaces[i].write else { return }
+    keys.seal.close(pn, head[0..hn], d.payload.view_of(), mut out)
+    let mask = keys.mask.of(out.view_range(at + 4, at + 20))
+    out.set(start, out.byte(start) ^ (mask[0] & (if i == 2 { 0x1f } else { 0x0f })))
+    for k in 0..n { out.set(at + k, out.byte(at + k) ^ mask[1 + k]) }
+    let size = out.len() - start
+    c.spaces[i].next = pn + 1
+    if i == 2 { c.write_count += 1 }
+    if d.eliciting {
+        c.spaces[i].eliciting += 1
+        c.spaces[i].last_eliciting = now
+        c.window.in_flight += size
+        c.window.credit -= std.num.min(c.window.credit, size)
+    }
+    let Draft { items, payload, eliciting, .. } = d
+    c.spaces[i].sent.push(Sent { time: now, size: if eliciting { size } else { 0 }, eliciting, over: false, lost: false, items })
+    if i == 2 { c.head = payload }
+    if c.write_count >= TURN_AFTER { let _ = c.update_keys(now) }
+}
+
+/// Fills a packet with what is due, most urgent first.
+fn Conn.fill(mut c: Conn, mut d: Draft, room: u64, now: u64) {
+    let i = d.space
+    let probing = c.spaces[i].probes > 0
+    let ack_due = c.spaces[i].ack_at <= now
+    let fits = c.window.in_flight + MIN_DATAGRAM <= c.window.size
+    let paced = c.window.credit >= MIN_DATAGRAM || c.window.in_flight == 0
+    let data = probing || (fits && paced)
+    let waiting = c.has_data(i)
+    if !ack_due && !(data && (waiting || probing)) {
+        if waiting && fits && !paced { c.pace_at = c.window.ready_at(c.rtt, MIN_DATAGRAM, now) }
+        return
+    }
+    if c.spaces[i].owed > 0 || (ack_due && c.spaces[i].got.len() > 0) { c.write_ack(mut d, room, now) }
+    if !data { return }
+    if c.spaces[i].crypto_out.pending(NEVER) {
+        while c.spaces[i].crypto_out.pending(NEVER) && d.payload.len() + 32 < room {
+            let r = c.spaces[i].crypto_out.piece(NEVER, room - d.payload.len() - 14)
+            if r.from == r.to { break }
+            d.payload.push_byte(6)
+            push_num(mut d.payload, r.from)
+            push_num(mut d.payload, r.to - r.from)
+            d.payload.push_bytes(c.spaces[i].crypto_out.view(r))
+            let _ = c.spaces[i].crypto_out.sent(r)
+            d.items.push(.Crypto { from: r.from, to: r.to })
+            d.eliciting = true
+        }
+    }
+    if i == 2 {
+        c.write_control(mut d, room)
+        c.write_datagrams(mut d, room)
+        c.write_streams(mut d, room)
+    }
+    if probing {
+        c.spaces[i].probes -= 1
+        if !d.eliciting && d.payload.len() < room {
+            d.payload.push_byte(1)
+            d.items.push(.Ping)
+            d.eliciting = true
+        }
+    }
+}
+
+fn Conn.has_data(c: Conn, i: u64) -> bool {
+    if c.spaces[i].crypto_out.pending(NEVER) { return true }
+    if c.spaces[i].todo.len() > 0 { return true }
+    i == 2 && c.has_params && (!c.queue.is_empty() || !c.datagrams.is_empty())
+}
+
+fn Conn.write_ack(mut c: Conn, mut d: Draft, room: u64, now: u64) {
+    let i = d.space
+    let n = c.spaces[i].got.len()
+    if n == 0 { return }
+    let top = c.spaces[i].got[n - 1]
+    let count = std.num.min(std.num.min(n - 1, 31), if room > 60 { (room - 60) / 16 } else { 0 })
+    d.payload.push_byte(2)
+    push_num(mut d.payload, top.to - 1)
+    push_num(mut d.payload, (now - std.num.min(now, c.spaces[i].largest_at)) / 1000 / 8)
+    push_num(mut d.payload, count)
+    push_num(mut d.payload, top.to - 1 - top.from)
+    let low = top.from
+    for k in 0..count {
+        let r = c.spaces[i].got[n - 2 - k]
+        push_num(mut d.payload, low - r.to - 1)
+        push_num(mut d.payload, r.to - 1 - r.from)
+        low = r.from
+    }
+    d.items.push(.Ack { largest: top.to - 1 })
+    c.spaces[i].owed = 0
+    c.spaces[i].ack_at = NEVER
+}
+
+fn Conn.write_control(mut c: Conn, mut d: Draft, room: u64) {
+    if c.spaces[2].todo.is_empty() { return }
+    let todo = std.mem.take(mut c.spaces[2].todo)
+    for x in todo {
+        // The longest of these frames is NEW_CONNECTION_ID.
+        if d.payload.len() + 48 > room { c.spaces[2].todo.push(x); continue }
+        let wrote = true
+        match x {
+            .MaxData => {
+                c.my_max_data = c.read_data + c.config.window
+                d.payload.push_byte(0x10)
+                push_num(mut d.payload, c.my_max_data)
+            }
+            .MaxStreamData { id } => if c.index.lookup(id) is .Some(s) && c.streams[s].inp.total is .None && !c.streams[s].in_over {
+                c.streams[s].in_max = c.streams[s].inp.top - c.streams[s].inp.ready() + c.streams[s].in_window
+                d.payload.push_byte(0x11)
+                push_num(mut d.payload, id)
+                push_num(mut d.payload, c.streams[s].in_max)
+            } else { wrote = false }
+            .MaxStreams { bidi } => {
+                let k: u64 = (if bidi { 0u64 } else { 2u64 }) + (if c.client { 1 } else { 0 })
+                d.payload.push_byte(if bidi { 0x12 } else { 0x13 })
+                push_num(mut d.payload, c.limits[k])
+            }
+            .NewCid { seq } => if c.locals.find({ l => l.seq == seq }) is .Some(l) {
+                d.payload.push_byte(0x18)
+                push_num(mut d.payload, seq)
+                push_num(mut d.payload, 0)
+                d.payload.push_byte(l.cid.len)
+                l.cid.push(mut d.payload)
+                d.payload.push_bytes(l.token)
+            } else { wrote = false }
+            .RetireCid { seq } => {
+                d.payload.push_byte(0x19)
+                push_num(mut d.payload, seq)
+            }
+            .Reset { id } => if c.index.lookup(id) is .Some(s) && c.streams[s].reset is .Some(code) {
+                let keep = c.streams[s].keep
+                d.payload.push_byte(if keep > 0 { 0x24 } else { 4 })
+                push_num(mut d.payload, id)
+                push_num(mut d.payload, code)
+                push_num(mut d.payload, c.streams[s].out.next)
+                if keep > 0 { push_num(mut d.payload, keep) }
+            } else { wrote = false }
+            .Stop { id } => if c.index.lookup(id) is .Some(s) && c.streams[s].stop is .Some(code) {
+                d.payload.push_byte(5)
+                push_num(mut d.payload, id)
+                push_num(mut d.payload, code)
+            } else { wrote = false }
+            .Done => d.payload.push_byte(0x1e)
+            .Ping => d.payload.push_byte(1)
+            _ => wrote = false
+        }
+        if wrote {
+            d.items.push(x)
+            d.eliciting = true
+        }
+    }
+}
+
+fn Conn.write_datagrams(mut c: Conn, mut d: Draft, room: u64) {
+    while c.datagrams.front() is .Some(b) {
+        let n = b.len()
+        if d.payload.len() + 3 + n > room {
+            // It fit when it was queued; if the path has shrunk since, it never will.
+            if d.payload.is_empty() { let _ = c.datagrams.pop_front(); continue }
+            return
+        }
+        d.payload.push_byte(0x31)
+        d.payload.push_u16_be(n.to_u16() | 0x4000)
+        d.payload.push_bytes(b.view_of())
+        d.eliciting = true
+        let _ = c.datagrams.pop_front()
+    }
+}
+
+fn Conn.write_streams(mut c: Conn, mut d: Draft, room: u64) {
+    if !c.has_params { return }
+    let turns = c.queue.len()
+    while turns > 0 && d.payload.len() + 24 < room {
+        turns -= 1
+        let .Some(id) = c.queue.pop_front() else { return }
+        let .Some(s) = c.index.lookup(id) else { continue }
+        c.streams[s].queued = false
+        if c.streams[s].reset is .Some(_) && c.streams[s].out.lost.is_empty() { continue }
+        while d.payload.len() + 24 < room {
+            // New bytes count against the whole connection, repeated ones do not.
+            let fresh = c.streams[s].out.lost.is_empty()
+            let limit = std.num.min(c.streams[s].out_max, c.streams[s].out.next + (c.peer_max_data - c.sent_data))
+            if !c.streams[s].out.pending(limit) {
+                if c.streams[s].out.pending(c.streams[s].out_max) { c.starved = true }
+                break
+            }
+            let probe_at = if fresh { c.streams[s].out.next } else { c.streams[s].out.lost[0].from }
+            let head = 1 + num_len(id) + num_len(probe_at) + 2
+            let r = c.streams[s].out.piece(limit, room - d.payload.len() - head)
+            if fresh { c.sent_data += r.to - r.from }
+            let fin = c.streams[s].out.sent(r)
+            d.payload.push_byte(0x0e | (if fin { 1u8 } else { 0u8 }))
+            push_num(mut d.payload, id)
+            push_num(mut d.payload, r.from)
+            d.payload.push_u16_be((r.to - r.from).to_u16() | 0x4000)
+            d.payload.push_bytes(c.streams[s].out.view(r))
+            d.items.push(.Stream { id, from: r.from, to: r.to, fin })
+            d.eliciting = true
+        }
+        if c.streams[s].out.pending(std.num.min(c.streams[s].out_max, c.streams[s].out.next + (c.peer_max_data - c.sent_data))) {
+            c.streams[s].queued = true
+            c.queue.push_back(id)
+        }
+    }
+}
+
+/// PATH_RESPONSE and PATH_CHALLENGE travel alone, to the address they are about.
+fn Conn.path_frames(mut c: Conn, now: u64, mut out: std.bytes.Bytes) -> Option<Transmit> {
+    if c.spaces[2].write is .None { return .None }
+    if c.replies.len() > 0 {
+        let r = c.replies[0]
+        let _ = c.replies.try_remove(0)
+        let d = Draft { space: 2, items: [], eliciting: true, payload: std.bytes.Bytes.new() }
+        d.payload.push_byte(0x1b)
+        d.payload.push_u64_be(r.token)
+        let start = out.len()
+        c.seal(move d, MIN_DATAGRAM, now, mut out)
+        c.count_sent(1, 0, now)
+        return .Some(Transmit { sock: r.sock, to: r.to, size: out.len() - start })
+    }
+    let .Some(t) = c.trial else { return .None }
+    if t.next_at > now || t.tries >= 6 { return .None }
+    let tries = t.tries + 1
+    let (sock, to, token, cid) = (t.sock, t.to, t.token, t.cid)
+    c.trial = .Some(Trial { sock, to, cid, token, tries, next_at: now + (std.num.max(c.rtt.pto(), 50 * MS) << std.num.min(tries, 4)), moving: t.moving, sent: 0, received: 0 })
+    let d = Draft { space: 2, items: [], eliciting: true, payload: std.bytes.Bytes.new() }
+    d.payload.push_byte(0x1a)
+    d.payload.push_u64_be(token)
+    let start = out.len()
+    let usual = c.dcid
+    c.dcid.cid = cid
+    c.seal(move d, MIN_DATAGRAM, now, mut out)
+    c.dcid = usual
+    c.count_sent(1, 0, now)
+    .Some(Transmit { sock, to, size: out.len() - start })
+}
+
+/// CONNECTION_CLOSE in every level the peer may be able to read (RFC 9000, 10.2.3).
+fn Conn.write_close(mut c: Conn, mut out: std.bytes.Bytes) {
+    for i in 0u64..3 {
+        if c.spaces[i].write is .None || c.spaces[i].dropped { continue }
+        if i == 2 && !c.complete && c.client { continue }
+        let d = Draft { space: i, items: [], eliciting: false, payload: std.bytes.Bytes.new() }
+        // The application's words would show in the clear before 1-RTT.
+        let app = c.end_app && i == 2
+        let code = if c.end_app && i < 2 { APPLICATION_ERROR } else { c.end_code }
+        let why = if c.end_app && i < 2 { "" } else { c.end_reason.clone() }
+        d.payload.push_byte(if app { 0x1d } else { 0x1c })
+        push_num(mut d.payload, code)
+        if !app { push_num(mut d.payload, 0) }
+        let text: [u8] = why
+        let n = std.num.min(text.len, 300)
+        push_num(mut d.payload, n)
+        d.payload.push_bytes(text[0..n])
+        let grow: u64 = if i == 0 { MIN_DATAGRAM } else { 0 }
+        // Padding goes to the first packet here: an Initial close is rarely followed by more.
+        if out.len() + grow > 1200 && i > 0 && !c.path.validated { break }
+        c.seal(move d, if i == 0 && c.spaces[1].write is .None { grow } else { 0 }, 0, mut out)
+    }
+}

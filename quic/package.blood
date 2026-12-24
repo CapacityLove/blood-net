@@ -1,0 +1,6 @@
+/// QUIC version 1 (RFC 9000, 9001, 9002, 9221) without I/O: datagrams and time come in as parameters.
+Package {
+    name: "quic"
+    src: "src"
+    deps: [Dep { name: "vtls", source: .Git { url: "https://github.com/CapacityLove/blood-rtc", tag: "v0.2.0", path: "vtls" }, caps: [.Fs] }]
+}

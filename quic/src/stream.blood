@@ -1,0 +1,257 @@
+/// Streams, their flow control, and datagrams (RFC 9000, 2 to 4; RFC 9221).
+namespace quic
+
+/// Bit 0 of a stream ID: opened by the server. Bit 1: one-way.
+pub fn is_bidi(id: u64) -> bool { id & 2 == 0 }
+
+fn Conn.is_ours(c: Conn, id: u64) -> bool { (id & 1 == 0) == c.client }
+fn Conn.sends(c: Conn, id: u64) -> bool { is_bidi(id) || c.is_ours(id) }
+fn Conn.receives(c: Conn, id: u64) -> bool { is_bidi(id) || !c.is_ours(id) }
+
+fn Conn.add_stream(mut c: Conn, id: u64) {
+    let ours = c.is_ours(id)
+    let out_max = if !is_bidi(id) { c.peer.max_stream_data_uni } else if ours { c.peer.max_stream_data_bidi_remote } else { c.peer.max_stream_data_bidi_local }
+    c.index.insert(id, c.streams.len())
+    c.streams.push(Stream {
+        id, out: SendBuf.new(), inp: RecvBuf.new(), has_out: c.sends(id), has_in: c.receives(id), out_max, in_max: c.config.stream_window,
+        in_window: c.config.stream_window, queued: false, wanting: false, told: false, reset: .None, keep: 0, reset_acked: false, stop: .None, cut: .None, in_over: false,
+    })
+}
+
+/// The place of a stream the peer mentions, opening it when it is a new one of the peer's; `None` when it is over.
+fn Conn.find(mut c: Conn, id: u64) -> Option<u64> fails { Fault } {
+    if c.index.lookup(id) is .Some(s) { return .Some(s) }
+    let k = id & 3
+    let n = id >> 2
+    if n < c.opened[k] { return .None }
+    if c.is_ours(id) { fail Fault { code: STREAM_STATE_ERROR, why: "a frame for a stream never opened" } }
+    if n >= c.limits[k] { fail Fault { code: STREAM_LIMIT_ERROR, why: "too many streams" } }
+    while c.opened[k] <= n {
+        let next = c.opened[k] << 2 | k
+        c.add_stream(next)
+        c.opened[k] += 1
+        c.events.push_back(.Opened { id: next })
+    }
+    .Some(c.streams.len() - 1)
+}
+
+/// Counts new bytes against both windows.
+fn Conn.count_received(mut c: Conn, s: u64, end: u64) fails { Fault } {
+    if c.streams[s].inp.total is .Some(t) && end > t { fail Fault { code: FINAL_SIZE_ERROR, why: "data after the end of a stream" } }
+    if end <= c.streams[s].inp.highest { return }
+    if end > c.streams[s].in_max { fail Fault { code: FLOW_CONTROL_ERROR, why: "stream window exceeded" } }
+    c.got_data += end - c.streams[s].inp.highest
+    if c.got_data > c.my_max_data { fail Fault { code: FLOW_CONTROL_ERROR, why: "connection window exceeded" } }
+}
+
+fn Conn.on_stream(mut c: Conn, id: u64, at: u64, data: [u8], fin: bool) fails { Fault } {
+    if !c.receives(id) { fail Fault { code: STREAM_STATE_ERROR, why: "data on a send-only stream" } }
+    let .Some(s) = c.find(id)? else { return }
+    let end = at + data.len
+    c.count_received(s, end)?
+    if fin {
+        if c.streams[s].inp.total is .Some(t) && t != end { fail Fault { code: FINAL_SIZE_ERROR, why: "the end of a stream moved" } }
+        if end < c.streams[s].inp.highest { fail Fault { code: FINAL_SIZE_ERROR, why: "a stream ends before its data" } }
+        c.streams[s].inp.total = .Some(end)
+    }
+    let before = c.streams[s].inp.top
+    let dropped = c.streams[s].in_over || c.streams[s].stop is .Some(_)
+    if dropped {
+        // Nobody reads this: only the counting matters.
+        if end > c.streams[s].inp.highest {
+            c.credit(end - c.streams[s].inp.highest)
+            c.streams[s].inp.highest = end
+        }
+        if fin && !c.streams[s].in_over {
+            c.streams[s].in_over = true
+            c.maybe_forget(s)
+        }
+        return
+    }
+    c.streams[s].inp.take(at, data)?
+    let whole = if c.streams[s].inp.total is .Some(t) { c.streams[s].inp.top == t } else { false }
+    if (c.streams[s].inp.top > before || whole) && !c.streams[s].told {
+        c.streams[s].told = true
+        c.events.push_back(.Readable { id })
+    }
+}
+
+/// `keep` bytes from the start still have to reach the application first.
+fn Conn.on_reset(mut c: Conn, id: u64, code: u64, size: u64, keep: u64) fails { Fault } {
+    if !c.receives(id) { fail Fault { code: STREAM_STATE_ERROR, why: "RESET_STREAM for a send-only stream" } }
+    let .Some(s) = c.find(id)? else { return }
+    c.count_received(s, size)?
+    if size < c.streams[s].inp.highest { fail Fault { code: FINAL_SIZE_ERROR, why: "a reset before the data" } }
+    if c.streams[s].inp.total is .Some(t) && t != size { fail Fault { code: FINAL_SIZE_ERROR, why: "the end of a stream moved" } }
+    if c.streams[s].in_over { return }
+    c.streams[s].inp.total = .Some(size)
+    if c.streams[s].inp.highest < size {
+        if c.streams[s].stop is .Some(_) { c.credit(size - c.streams[s].inp.highest) }
+        c.streams[s].inp.highest = size
+    }
+    // Everything had arrived already: the end counts, not the reset.
+    if c.streams[s].stop is .None && c.streams[s].inp.top == size { return }
+    c.streams[s].cut = .Some((code, keep))
+    c.try_cut(s)
+}
+
+/// Ends the receiving half once the bytes to keep have been read.
+fn Conn.try_cut(mut c: Conn, s: u64) {
+    let .Some((code, keep)) = c.streams[s].cut else { return }
+    let taken = c.streams[s].inp.top - c.streams[s].inp.ready()
+    let stopped = c.streams[s].stop is .Some(_)
+    if taken < keep && !stopped { return }
+    // Bytes thrown away after `stop` were credited already.
+    if !stopped { c.credit(c.streams[s].inp.highest - taken) }
+    c.streams[s].inp = RecvBuf.new()
+    c.streams[s].in_over = true
+    c.events.push_back(.Reset { id: c.streams[s].id, code })
+    c.maybe_forget(s)
+}
+
+fn Conn.on_stop(mut c: Conn, id: u64, code: u64) fails { Fault } {
+    if !c.sends(id) { fail Fault { code: STREAM_STATE_ERROR, why: "STOP_SENDING for a receive-only stream" } }
+    let .Some(s) = c.find(id)? else { return }
+    if c.streams[s].reset is .Some(_) || c.streams[s].out.done() { return }
+    c.streams[s].reset = .Some(code)
+    c.spaces[2].todo.push(.Reset { id })
+    c.events.push_back(.Stopped { id, code })
+}
+
+/// Bytes the application took or will never see: the peer may send as many again.
+fn Conn.credit(mut c: Conn, n: u64) {
+    c.read_data += n
+    if c.read_data + c.config.window - c.my_max_data >= c.config.window / 2 && !(c.spaces[2].todo.any({ x => x is .MaxData })) { c.spaces[2].todo.push(.MaxData) }
+}
+
+fn Conn.enqueue(mut c: Conn, s: u64) {
+    if c.streams[s].queued || !c.streams[s].out.pending(c.streams[s].out_max) { return }
+    if c.streams[s].reset is .Some(_) && c.streams[s].out.lost.is_empty() { return }
+    c.streams[s].queued = true
+    c.queue.push_back(c.streams[s].id)
+}
+
+fn Conn.requeue_all(mut c: Conn) {
+    c.starved = false
+    for s in 0..c.streams.len() { c.enqueue(s) }
+}
+
+/// Forgets a stream whose both halves are over, and lets the peer open another.
+fn Conn.maybe_forget(mut c: Conn, s: u64) {
+    let out_over = !c.streams[s].has_out || (c.streams[s].reset_acked && c.streams[s].out.base >= c.streams[s].keep) || (c.streams[s].reset is .None && c.streams[s].out.done())
+    let in_over = !c.streams[s].has_in || c.streams[s].in_over
+    if !out_over || !in_over { return }
+    let id = c.streams[s].id
+    let _ = c.index.remove(id)
+    let _ = c.streams.swap_remove(s) catch { std.NotFound { .. } => return }
+    if s < c.streams.len() { c.index.insert(c.streams[s].id, s) }
+    if !c.is_ours(id) {
+        c.limits[id & 3] += 1
+        let bidi = is_bidi(id)
+        if !(c.spaces[2].todo.any({ x => if x is .MaxStreams { bidi: b } { b == bidi } else { false } })) { c.spaces[2].todo.push(.MaxStreams { bidi }) }
+    }
+}
+
+/// Opens a stream; `None` until the handshake is complete and while the peer allows no more: `MoreStreams` tells.
+pub fn Conn.open(mut c: Conn, bidi: bool) -> Option<u64> {
+    if !c.has_params || !(c.phase is .Open) || (c.client && !c.complete) { return .None }
+    let k: u64 = (if bidi { 0u64 } else { 2u64 }) + (if c.client { 0 } else { 1 })
+    if c.opened[k] >= c.limits[k] {
+        c.blocked_open[k / 2] = true
+        return .None
+    }
+    let id = c.opened[k] << 2 | k
+    c.opened[k] += 1
+    c.add_stream(id)
+    .Some(id)
+}
+
+/// Queues bytes for sending and answers how many it took: `config.send_buffer` bounds what is held. When it took less
+/// than all, `Writable` comes once there is room. 0 for a stream that is over.
+pub fn Conn.write(mut c: Conn, id: u64, data: [u8]) -> u64 {
+    let .Some(s) = c.index.lookup(id) else { return 0 }
+    if !c.streams[s].has_out || c.streams[s].out.fin || c.streams[s].reset is .Some(_) { return 0 }
+    let held = c.streams[s].out.end() - c.streams[s].out.base
+    let n = std.num.min(data.len, c.config.send_buffer - std.num.min(held, c.config.send_buffer))
+    if n < data.len { c.streams[s].wanting = true }
+    if n > 0 {
+        c.streams[s].out.push(data[0..n])
+        c.enqueue(s)
+    }
+    n
+}
+
+/// Ends this side's half after the bytes written so far.
+pub fn Conn.finish(mut c: Conn, id: u64) {
+    let .Some(s) = c.index.lookup(id) else { return }
+    if !c.streams[s].has_out || c.streams[s].reset is .Some(_) { return }
+    c.streams[s].out.fin = true
+    c.enqueue(s)
+}
+
+/// Appends what has arrived to `out`, at most `max` bytes, and says whether the stream has ended and all is read.
+pub fn Conn.read(mut c: Conn, id: u64, max: u64, mut out: std.bytes.Bytes) -> bool {
+    let .Some(s) = c.index.lookup(id) else { return true }
+    if c.streams[s].in_over || !c.streams[s].has_in { return true }
+    let n = c.streams[s].inp.read(max, mut out)
+    if n > 0 {
+        c.credit(n)
+        let taken = c.streams[s].inp.top - c.streams[s].inp.ready()
+        let low = taken + c.streams[s].in_window - c.streams[s].in_max >= c.streams[s].in_window / 2
+        if low && c.streams[s].inp.total is .None {
+            // Reserved at once, so the frame is queued only once per half window.
+            c.streams[s].in_max = taken + c.streams[s].in_window
+            c.spaces[2].todo.push(.MaxStreamData { id })
+        }
+    }
+    if c.streams[s].inp.done() {
+        c.streams[s].in_over = true
+        c.maybe_forget(s)
+        return true
+    }
+    if c.streams[s].inp.ready() == 0 { c.streams[s].told = false }
+    c.try_cut(s)
+    false
+}
+
+/// Abandons this side's half: the peer gets `code`, unsent bytes are dropped. The first `keep` bytes still arrive when
+/// they were sent already and the peer knows RESET_STREAM_AT (draft-ietf-quic-reliable-stream-reset).
+pub fn Conn.reset(mut c: Conn, id: u64, code: u64, keep: u64 = 0) requires code <= 4611686018427387903 {
+    let .Some(s) = c.index.lookup(id) else { return }
+    if !c.streams[s].has_out || c.streams[s].reset is .Some(_) || c.streams[s].out.done() { return }
+    if keep > 0 && c.peer.reset_at { c.streams[s].keep = std.num.min(keep, c.streams[s].out.next) }
+    c.streams[s].reset = .Some(code)
+    c.spaces[2].todo.push(.Reset { id })
+}
+
+/// Asks the peer to stop sending; what still comes is thrown away.
+pub fn Conn.stop(mut c: Conn, id: u64, code: u64) requires code <= 4611686018427387903 {
+    let .Some(s) = c.index.lookup(id) else { return }
+    if !c.streams[s].has_in || c.streams[s].in_over || c.streams[s].stop is .Some(_) { return }
+    c.streams[s].stop = .Some(code)
+    c.credit(c.streams[s].inp.highest - (c.streams[s].inp.top - c.streams[s].inp.ready()))
+    let highest = c.streams[s].inp.highest
+    let total = c.streams[s].inp.total
+    c.streams[s].inp = RecvBuf.new()
+    c.streams[s].inp.highest = highest
+    c.streams[s].inp.total = total
+    if total is .Some(_) {
+        c.streams[s].in_over = true
+        c.maybe_forget(s)
+        return
+    }
+    c.spaces[2].todo.push(.Stop { id })
+}
+
+/// The longest datagram `send_datagram` takes now; 0 when the peer takes none.
+pub fn Conn.max_datagram(c: Conn) -> u64 {
+    if !c.has_params || c.peer.max_datagram < 4 { return 0 }
+    std.num.min(c.path.mtu - c.dcid.cid.size() - 1 - 4 - 16 - 3 - 40, c.peer.max_datagram - 3)
+}
+
+/// Queues an unreliable datagram. False when it is too long or too many wait.
+pub fn Conn.send_datagram(mut c: Conn, data: [u8]) -> bool {
+    if data.len > c.max_datagram() || c.max_datagram() == 0 || c.datagrams.len() >= MAX_DATAGRAMS || !(c.phase is .Open) { return false }
+    c.datagrams.push_back(std.slice.to_vec(data))
+    true
+}
