@@ -390,13 +390,32 @@ func datagrams(addr string, links chan *link) error {
 
 func curl() error {
 	addr, _ := serve(false, site())
-	return curlSuite(addr, "h3drive", true)
+	return curlSuite(addr, "h3drive")
 }
 
-// curlSuite puts two requests on one connection with reuse. With loss curl 8.14 on OpenSSL 3.5's QUIC cannot do that: on
-// one connection in eight it never sends its control and QPACK streams, to quic-go neither, and then its second request
-// refers to a table that nobody else has.
-func curlSuite(addr, name string, reuse bool) error {
+// curlForgot tells from curl's own log whether it asked twice without ever sending its control stream. curl 8.14 on
+// OpenSSL 3.5's QUIC does that now and then, with loss on one connection in eight, to quic-go as well. Its QPACK streams are
+// missing too, so its second request refers to a table that nobody else has: no server can answer.
+func curlForgot(logs string) bool {
+	files, _ := filepath.Glob(filepath.Join(logs, "*"))
+	for _, f := range files {
+		text, _ := os.ReadFile(f)
+		control, second := false, false
+		for _, line := range strings.Split(string(text), "\n") {
+			if strings.Contains(line, "packet_sent") {
+				control = control || strings.Contains(line, `"stream_id":2,`) || strings.Contains(line, `"stream_id":2}`)
+				second = second || strings.Contains(line, `"stream_id":4,`) || strings.Contains(line, `"stream_id":4}`)
+			}
+		}
+		if second && !control {
+			return true
+		}
+	}
+	return false
+}
+
+// curlSuite asks with curl, two requests on one connection first.
+func curlSuite(addr, name string) error {
 	f, err := os.CreateTemp("", "h3")
 	check(err)
 	defer os.Remove(f.Name())
@@ -407,14 +426,16 @@ func curlSuite(addr, name string, reuse bool) error {
 		c.Stderr = os.Stderr
 		return c.Output()
 	}
-	args := []string{"https://" + addr + "/big", "https://" + addr + "/big"}
-	b, err := []byte(nil), error(nil)
-	if reuse {
-		b, err = run(args...)
-	} else {
-		for _, url := range args {
-			part, e := run(url)
-			b, err = append(b, part...), errors.Join(err, e)
+	var b []byte
+	for range 6 {
+		logs, e := os.MkdirTemp("", "h3")
+		check(e)
+		defer os.RemoveAll(logs)
+		os.Setenv("QLOGDIR", logs)
+		b, err = run("https://"+addr+"/big", "https://"+addr+"/big")
+		os.Unsetenv("QLOGDIR")
+		if err == nil || !curlForgot(logs) {
+			break
 		}
 	}
 	if err = errors.Join(err, want("curl GET", bytes.Equal(b, append(pattern(big1), pattern(big1)...)), true)); err != nil {

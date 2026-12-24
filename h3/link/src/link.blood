@@ -110,8 +110,8 @@ pub fn Link.next_event(mut l: Link, now: u64) -> Option<h3.Event> {
     loop {
         if l.http.next_event() is .Some(e) { return .Some(e) }
         l.actions(now)
-        // One step at a time: what HTTP/3 makes of it comes before the next stream is read.
-        if !l.arrivals() && !l.reading() { return .None }
+        // What HTTP/3 makes of the news comes before any stream is read.
+        if !l.arrivals() && !l.reading(now) { return .None }
     }
 }
 
@@ -158,11 +158,13 @@ priv fn Link.arrivals(mut l: Link) -> bool {
     any
 }
 
-/// The most that is read at once: small frames make many events.
+/// About the most that is read before the events are given out: small frames make many.
 priv const PIECE: u64 = 65536
 
-/// Reads a piece of the next stream that has something, unless the application has left too much untaken.
-priv fn Link.reading(mut l: Link) -> bool {
+/// Reads from the streams in turn, except where the application has left too much untaken.
+priv fn Link.reading(mut l: Link, now: u64) -> bool {
+    let any = false
+    let total: u64 = 0
     while l.ready.pop_front() is .Some(id) {
         let i = l.index.lookup(id) ?? continue
         l.lanes[i].queued = false
@@ -179,9 +181,13 @@ priv fn Link.reading(mut l: Link) -> bool {
         if n == 0 && !over { continue }
         l.http.receive(id, l.buf.view_of(), over)
         l.tidy(id)
-        return true
+        any = true
+        total += n
+        if total >= PIECE { break }
+        // It may have ended other streams.
+        l.actions(now)
     }
-    false
+    any
 }
 
 /// Does what HTTP/3 asks for.

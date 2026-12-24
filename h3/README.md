@@ -124,23 +124,23 @@ A server gets `.Headers` with `head` = `.Request` and answers with `respond`, `s
 `./check.sh` runs all of it: types, lint, unit tests, and the comparison with other implementations.
 
 - `oracle/qpack.py`: QPACK against ls-qpack, both ways, with five table settings, late table updates and late acknowledgements; 6000 damaged sections with the same verdict as ls-qpack, apart from two points where the standard differs from it; 1500 damaged table streams.
-- `oracle/web.go`: `h3web` over real UDP sockets on loopback, as client and as server, with quic-go/http3 0.67, webtransport-go 0.14, ngtcp2 1.27 with nghttp3 1.20, and curl as a client: bodies up to 3 MiB both ways, thousands of requests, more at once than the peer allows, trailers, 1xx, resets, GOAWAY; WebTransport streams, datagrams and the code of the close. Most of it again with 5% of datagrams lost each way, 10% out of order and 2% repeated. There curl gets one request a connection: curl 8.14 with OpenSSL's QUIC sometimes never sends its control and QPACK streams (to quic-go neither), and then nobody can decode its second request. A client that takes 1 MB/s of 100 MB holds the server back.
+- `oracle/web.go`: `h3web` over real UDP sockets on loopback, as client and as server, with quic-go/http3 0.67, webtransport-go 0.14, ngtcp2 1.27 with nghttp3 1.20, and curl as a client: bodies up to 3 MiB both ways, thousands of requests, more at once than the peer allows, trailers, 1xx, resets, GOAWAY; WebTransport streams, datagrams and the code of the close. Most of it again with 5% of datagrams lost each way, 10% out of order and 2% repeated. curl 8.14 with OpenSSL's QUIC now and then never sends its control and QPACK streams (to quic-go neither), and then nobody can decode its second request: when curl's own log shows that, the check asks again. A client that takes 1 MB/s of 100 MB holds the server back.
 - `oracle/main.go`: the same package over quic-go's QUIC, to show that it does not depend on ours.
 - Unit tests: the examples of RFC 9204, RFC 7541 and RFC 9000, the error codes of RFC 9114, 4000 connections with damaged streams, and 6000 with frames, settings, capsules and table instructions full of extreme numbers. For `h3link`: loss, more requests than streams, a slow reader, a body cut by a reset, a session that ends while its streams go on.
 
 `./live.sh` asks public sites with the system's root certificates. It is separate, because other people's sites change. On 24 December 2026 all six answered 200: cloudflare-quic.com, www.google.com, www.facebook.com, quic.nginx.org, www.litespeedtech.com, www.fastly.com.
 
-`target/h3oracle target/h3drive target/h3web PEERS bench` measures 400000 requests of 100 bytes, 100 at a time, and ten bodies of 50 MB one after another, over one connection on loopback. Processor time is that of the whole program, user and system. `http.h3` is the package of Blood 0.0.22, whose QUIC is ngtcp2 1.27 with OpenSSL 3.5 through C. The median of three runs on a virtual machine with 8 cores that had other work to do as well; from one time to the next the rates differed by up to a half, the processor time by up to a sixth:
+`target/h3oracle target/h3drive target/h3web PEERS bench` measures 400000 requests of 100 bytes, 100 at a time, and ten bodies of 50 MB one after another, over one connection on loopback. Processor time is that of the whole program, user and system. `http.h3` is the package of Blood 0.0.22, whose QUIC is ngtcp2 1.27 with OpenSSL 3.5 through C. The median of three runs on a virtual machine with 8 cores that had other work to do as well; from one time to the next the rates differed by up to 1.7 times, the processor time by up to a fifth:
 
 | Client to server | requests/s | client, µs a request | server, µs a request | MB/s | client, s a GB | server, s a GB |
 |---|---|---|---|---|---|---|
-| quic-go to quic-go | 67376 | 27.3 | 25.7 | 606 | 1.41 | 1.93 |
-| quic-go to h3 | 128627 | 21.8 | 3.5 | 689 | 1.66 | 1.36 |
-| quic-go to http.h3 | 82262 | 23.7 | 4.4 | 583 | 1.59 | 1.52 |
-| h3 to quic-go | 146654 | 3.5 | 21.0 | 649 | 0.81 | 1.77 |
-| h3 to h3 | 284223 | 2.3 | 1.5 | 777 | 0.86 | 1.29 |
-| http.h3 to quic-go | 134573 | 3.4 | 21.5 | 605 | 1.02 | 1.86 |
-| http.h3 to http.h3 | 286581 | 2.0 | 2.0 | 630 | 1.05 | 1.37 |
+| quic-go to quic-go | 81278 | 30.1 | 27.6 | 716 | 1.42 | 1.91 |
+| quic-go to h3 | 125343 | 22.6 | 3.7 | 694 | 1.75 | 1.43 |
+| quic-go to http.h3 | 127125 | 22.1 | 4.4 | 775 | 1.44 | 1.29 |
+| h3 to quic-go | 143935 | 3.7 | 22.3 | 661 | 0.79 | 1.77 |
+| h3 to h3 | 259342 | 2.4 | 1.7 | 767 | 0.87 | 1.30 |
+| http.h3 to quic-go | 167654 | 3.2 | 20.7 | 596 | 1.05 | 1.88 |
+| http.h3 to http.h3 | 493979 | 1.7 | 1.7 | 637 | 1.07 | 1.31 |
 
 `h3` and `http.h3` run on one thread, quic-go on many, which costs it processor time and is not needed for one connection.
 
