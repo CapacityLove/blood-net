@@ -84,7 +84,7 @@ test "ranges" {
 priv struct Flying { at: u64, up: bool, from: std.sys.SocketAddr, bytes: Vec<u8> }
 
 /// A client and a server joined by a network in memory.
-priv struct Net { client: Conn, server: Option<Conn>, router: Router, tls: vtls.TlsServer, now: u64, flying: Vec<Flying>, dice: Dice, loss: u64, damage: u64, seen: Vec<u8>, seen_end: bool, back: Vec<u8>, back_end: bool, closed: Vec<u64>, resets: Vec<u64>, rest: std.bytes.Bytes, echoing: u64, over: bool, home: u16 }
+priv struct Net { client: Conn, server: Option<Conn>, router: Router, tls: vtls.TlsServer, now: u64, flying: Vec<Flying>, dice: Dice, loss: u64, damage: u64, seen: Vec<u8>, seen_end: bool, back: Vec<u8>, back_end: bool, closed: Vec<u64>, resets: Vec<u64>, rest: std.bytes.Bytes, echoing: u64, over: bool, quiet: bool, home: u16 }
 
 priv fn addr(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
 
@@ -104,7 +104,7 @@ priv fn net(config: Config, retry: bool, loss: u64, damage: u64, seed: u8) -> Ne
         }
     }
     c.close()
-    Net { client: conn, server: .None, router: Router.new(config, [seed + 1; 32], [9; 32], retry), tls, now: 1000, flying: [], dice: Dice { x: 77 + seed.to_u64() }, loss, damage, seen: [], seen_end: false, back: [], back_end: false, closed: [], resets: [], rest: std.bytes.Bytes.new(), echoing: 0, over: false, home: 1 }
+    Net { client: conn, server: .None, router: Router.new(config, [seed + 1; 32], [9; 32], retry), tls, now: 1000, flying: [], dice: Dice { x: 77 + seed.to_u64() }, loss, damage, seen: [], seen_end: false, back: [], back_end: false, closed: [], resets: [], rest: std.bytes.Bytes.new(), echoing: 0, over: false, quiet: false, home: 1 }
 }
 
 priv fn Net.send(mut n: Net, up: bool, from: std.sys.SocketAddr, bytes: [u8], size: u64) {
@@ -186,6 +186,8 @@ priv fn Net.put(mut n: Net, move s: Conn) {
 
 priv fn Net.echo(mut n: Net, mut s: Conn) {
     while s.poll() is .Some(e) {
+        // The test itself plays both applications.
+        if n.quiet { if e is .Closed { code, .. } { n.closed.push(1000 + code) }; continue }
         match e {
             .Readable { id } => {
                 n.over = s.read(id, std.u64.MAX, mut n.rest)
@@ -196,12 +198,14 @@ priv fn Net.echo(mut n: Net, mut s: Conn) {
             _ => ()
         }
     }
+    if n.quiet { return }
     n.rest.consume(s.write(n.echoing, n.rest.view_of()))
     if n.over && n.rest.is_empty() { s.finish(n.echoing); n.over = false }
 }
 
 priv fn Net.hear(mut n: Net) {
     while n.client.poll() is .Some(e) {
+        if n.quiet { if e is .Closed { code, .. } { n.closed.push(code) }; continue }
         match e {
             .Readable { id } => {
                 let b = std.bytes.Bytes.new()
@@ -359,5 +363,157 @@ test "random transport parameters" {
         for _ in 0..1 + d.roll(3) { let i = d.roll(b.len()); b[i] = d.roll(256).to_u8() }
         let cut = d.roll(b.len() + 1)
         try { let _ = Params.decode(b.view_range(0, cut), d.roll(2) == 0)? } catch { Fault { code, .. } => { assert code == TRANSPORT_PARAMETER_ERROR } }
+    }
+}
+
+test "received pieces against a plain array" {
+    let d = Dice { x: 31337 }
+    for _ in 0..300 {
+        let size = 1 + d.roll(400)
+        let data = sample(size)
+        let b = RecvBuf.new()
+        let out = std.bytes.Bytes.new()
+        let steps: u64 = 0
+        while out.len() < size {
+            let at = d.roll(size)
+            let n = d.roll(std.num.min(size - at, 60) + 1)
+            b.take(at, data.view_range(at, at + n))?
+            let _ = b.read(d.roll(50), mut out)
+            let held: u64 = 0
+            for i in 0..b.parts.len() {
+                held += b.parts[i].data.len()
+                let end = b.parts[i].at + b.parts[i].data.len()
+                assert if i + 1 < b.parts.len() { end <= b.parts[i + 1].at } else { end <= size }
+            }
+            assert held <= size
+            steps += 1
+            assert steps < 100000
+        }
+        assert out.view_of() == data.view_of()
+    }
+}
+
+priv fn ready(seed: u8) -> Net fails { Fault } {
+    let n = net(Config {}, false, 0, 0, seed)?
+    while !n.client.confirmed { n.step() }
+    n
+}
+
+priv fn took(mut c: Conn, from: std.sys.SocketAddr, b: [u8], now: u64) -> bool {
+    try { c.frames(2, 0, from, b, 9000, now)?; true } catch { Fault { .. } => false }
+}
+
+test "hostile peers" {
+    // The longest acknowledgement delay with the largest exponent.
+    let n = ready(1)?
+    n.client.peer.ack_delay_exponent = 20
+    let _ = n.client.open(true)
+    n.client.spaces[2].todo.push(.Ping)
+    let out = std.bytes.Bytes.new()
+    let _ = n.client.transmit(n.now, mut out, 1)
+    let b = std.bytes.Bytes.new()
+    for v: u64 in [2u64, n.client.spaces[2].next - 1, 4611686018427387903, 0, 0] { push_num(mut b, v) }
+    assert took(mut n.client, addr(9), b.view_of(), n.now)
+    // As many empty tickets as fit, delivered at once.
+    b.clear()
+    for _ in 0..60000 { b.push_bytes([4u8, 0, 0, 0]) }
+    n.client.spaces[2].crypto_in.take(n.client.spaces[2].crypto_in.top, b.view_of()) ?? ()
+    n.client.after_handshake() ?? ()
+    assert n.client.spaces[2].crypto_in.ready() == 0
+    n.end()
+
+    // An idle timeout that does not fit into nanoseconds.
+    let n = net(Config { idle_ms: 0 }, false, 0, 0, 2)?
+    n.client.peer.max_idle_ms = 4611686018427387903
+    assert n.client.idle_at() > 0
+    n.end()
+
+    // Challenges from a forged address: one short answer for all of them.
+    let n = ready(3)?
+    b.clear()
+    for _ in 0..8 { b.push_byte(0x1a); b.push_u64_be(1) }
+    assert took(mut n.client, addr(66), b.view_of(), n.now)
+    out.clear()
+    let first = n.client.transmit(n.now, mut out, 8)
+    assert first is .Some(t) && t.to == addr(66) && out.len() <= 3 * b.len()
+    out.clear()
+    let second = n.client.transmit(n.now, mut out, 8)
+    assert !(second is .Some(t) && t.to == addr(66))
+    n.end()
+
+    // Rubbish in the shape of an Initial packet leaves nothing behind.
+    let n = ready(4)?
+    let junk = [7u8; 1200]
+    junk[0] = 0xc3
+    std.bytes.store_u32_be_slice(mut junk, 1, VERSION)
+    junk[5] = 8
+    junk[14] = 0
+    junk[15] = 0
+    junk[16] = 0x44
+    for k in 0u64..50 {
+        junk[6] = k.to_u8()
+        match move n.router.route(n.tls, 0, addr(70), junk, n.now, std.time.Timestamp { ns: WALL }) {
+            .New { conn, .. } => { conn.free(); assert false }
+            .Drop => ()
+            .Known { .. } | .Reply { .. } => { assert false }
+        }
+    }
+    assert n.router.young.is_empty()
+    n.end()
+}
+
+/// Two honest sides that use everything there is: whatever they do, the connection has to live and come to rest.
+test "random use never ends a connection" {
+    for round in 0u64..40 {
+        let d = Dice { x: 1000 + round }
+        let config = if round % 2 == 0 { Config { idle_ms: 0, window: 6000, stream_window: 2500, streams_bidi: 5, streams_uni: 3 } } else { Config { idle_ms: 0, streams_bidi: 8 } }
+        let n = net(config, false, if round % 4 < 2 { 0 } else { 6 }, 0, (round % 100).to_u8() + 1)?
+        n.quiet = true
+        let up: Vec<u64> = []
+        let down: Vec<u64> = []
+        let steps: u64 = 0
+        while steps < 1500 {
+            steps += 1
+            n.step()
+            let old = std.mem.replace<Option<Conn>>(mut n.server, .None)
+            if move old is .Some(s) {
+                if steps < 1200 { play(mut n.client, mut up, mut d); play(mut s, mut down, mut d) }
+                else { settle(mut n.client); settle(mut s) }
+                n.put(move s)
+            }
+        }
+        assert "$round ${n.closed}" == "$round []"
+        let left: u64 = 0
+        if n.server is .Some(s) { left = s.streams.len(); assert s.spaces[2].todo.len() < 20 && s.window.in_flight == 0 }
+        assert "$round ${n.client.streams.len()} $left" == "$round 0 0"
+        assert n.client.window.in_flight == 0 && n.client.sent_data <= n.client.peer_max_data
+        n.end()
+    }
+}
+
+/// One random call of an application. `mine` are the streams it opened.
+priv fn play(mut c: Conn, mut mine: Vec<u64>, mut d: Dice) {
+    if d.roll(3) > 0 { return }
+    if d.roll(4) == 0 && c.open(d.roll(3) > 0) is .Some(id) { mine.push(id) }
+    if c.streams.is_empty() { return }
+    let id = c.streams[d.roll(c.streams.len())].id
+    let out = std.bytes.Bytes.new()
+    match d.roll(12) {
+        0 => c.reset(id, 5, d.roll(3) * 100)
+        1 => c.stop(id, 6)
+        2 | 3 => c.finish(id)
+        4 | 5 | 6 => { let _ = c.read(id, d.roll(5000), mut out) }
+        7 => { let _ = c.send_datagram([1u8, 2, 3]) }
+        _ => { let _ = c.write(id, sample(d.roll(4000))) }
+    }
+}
+
+/// Ends whatever is still open.
+priv fn settle(mut c: Conn) {
+    let out = std.bytes.Bytes.new()
+    for id in [s.id for s in c.streams] {
+        c.finish(id)
+        out.clear()
+        let _ = c.read(id, std.u64.MAX, mut out)
     }
 }

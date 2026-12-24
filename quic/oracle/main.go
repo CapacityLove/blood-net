@@ -204,7 +204,8 @@ func goServer(retry bool, conf *quic.Config) (int, func(), error) {
 	return c.LocalAddr().(*net.UDPAddr).Port, func() { ln.Close(); tr.Close(); c.Close() }, nil
 }
 
-type load struct{ streams, size, uni, datagrams int }
+// least is how many percent of the datagrams have to come back.
+type load struct{ streams, size, uni, datagrams, least int }
 
 // goClient echoes through a server and compares.
 func goClient(port int, l load, migrate bool) error {
@@ -269,7 +270,7 @@ func goClient(port int, l load, migrate bool) error {
 					time.Sleep(200 * time.Microsecond)
 				}
 			}()
-			for i := range l.datagrams * 8 / 10 {
+			for i := range l.datagrams * l.least / 100 {
 				b, err := conn.ReceiveDatagram(ctx)
 				if err != nil {
 					return fmt.Errorf("datagram %d: %w", i, err)
@@ -403,12 +404,14 @@ func main() {
 		return
 	}
 	echo := func(l load) []string {
-		return []string{fmt.Sprintf("streams=%d", l.streams), fmt.Sprintf("size=%d", l.size), fmt.Sprintf("uni=%d", l.uni), fmt.Sprintf("datagrams=%d", l.datagrams), "least=60"}
+		return []string{fmt.Sprintf("streams=%d", l.streams), fmt.Sprintf("size=%d", l.size), fmt.Sprintf("uni=%d", l.uni), fmt.Sprintf("datagrams=%d", l.datagrams), fmt.Sprintf("least=%d", l.least)}
 	}
 	conf := &quic.Config{EnableDatagrams: true, MaxIdleTimeout: 10 * time.Second}
-	small, wide, big := load{1, 1000, 1, 10}, load{300, 20000, 20, 0}, load{4, 5000000, 2, 200}
-	some := load{4, 400000, 2, 200}
-	calm := load{1, 1000, 1, 0}
+	small, wide, big := load{1, 1000, 1, 10, 100}, load{300, 20000, 20, 0, 0}, load{4, 5000000, 2, 200, 80}
+	// Nothing resends a datagram, and several share a packet, so that one loss takes a group: about 177 of 200 are to be
+	// expected through these faults, give or take a lot.
+	some := load{4, 400000, 2, 200, 60}
+	calm := load{1, 1000, 1, 0, 0}
 	lossy := faults{loss: 0.05, reorder: 0.1, repeat: 0.02, delay: 5 * time.Millisecond}
 	noisy := faults{loss: 0.01, damage: 0.05, delay: 2 * time.Millisecond}
 	var cases []testCase
@@ -444,7 +447,7 @@ func main() {
 		})
 	}
 	theirServer("small", false, nil, small)
-	theirServer("an empty stream", false, nil, load{3, 0, 0, 0})
+	theirServer("an empty stream", false, nil, load{3, 0, 0, 0, 0})
 	theirServer("many streams", false, nil, wide)
 	theirServer("big streams", false, nil, big)
 	theirServer("Retry", true, nil, small)
@@ -484,7 +487,7 @@ func main() {
 		})
 	}
 	theirClient("small", nil, small, false)
-	theirClient("an empty stream", nil, load{3, 0, 0, 0}, false)
+	theirClient("an empty stream", nil, load{3, 0, 0, 0, 0}, false)
 	theirClient("many streams", nil, wide, false)
 	theirClient("big streams", nil, big, false)
 	theirClient("Retry", nil, small, false, "retry=1")
@@ -646,7 +649,7 @@ func stateless() (string, error) {
 		crand.Read(junk)
 		c.Write(junk)
 	}
-	if err := goClient(port, load{1, 1000, 0, 0}, false); err != nil {
+	if err := goClient(port, load{1, 1000, 0, 0, 0}, false); err != nil {
 		return "", fmt.Errorf("after junk: %w", err)
 	}
 	return "", nil

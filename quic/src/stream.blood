@@ -84,13 +84,14 @@ fn Conn.on_reset(mut c: Conn, id: u64, code: u64, size: u64, keep: u64) fails { 
     if size < c.streams[s].inp.highest { fail Fault { code: FINAL_SIZE_ERROR, why: "a reset before the data" } }
     if c.streams[s].inp.total is .Some(t) && t != size { fail Fault { code: FINAL_SIZE_ERROR, why: "the end of a stream moved" } }
     if c.streams[s].in_over { return }
+    let whole = c.streams[s].inp.total is .Some(_) && c.streams[s].inp.top == size
     c.streams[s].inp.total = .Some(size)
     if c.streams[s].inp.highest < size {
         if c.streams[s].stop is .Some(_) { c.credit(size - c.streams[s].inp.highest) }
         c.streams[s].inp.highest = size
     }
     // Everything had arrived already: the end counts, not the reset.
-    if c.streams[s].stop is .None && c.streams[s].inp.top == size { return }
+    if c.streams[s].stop is .None && whole { return }
     c.streams[s].cut = .Some((code, keep))
     c.try_cut(s)
 }
@@ -103,7 +104,11 @@ fn Conn.try_cut(mut c: Conn, s: u64) {
     if taken < keep && !stopped { return }
     // Bytes thrown away after `stop` were credited already.
     if !stopped { c.credit(c.streams[s].inp.highest - taken) }
+    let (highest, total) = (c.streams[s].inp.highest, c.streams[s].inp.total)
     c.streams[s].inp = RecvBuf.new()
+    // Late frames are still counted against these.
+    c.streams[s].inp.highest = highest
+    c.streams[s].inp.total = total
     c.streams[s].in_over = true
     c.events.push_back(.Reset { id: c.streams[s].id, code })
     c.maybe_forget(s)
@@ -114,6 +119,7 @@ fn Conn.on_stop(mut c: Conn, id: u64, code: u64) fails { Fault } {
     let .Some(s) = c.find(id)? else { return }
     if c.streams[s].reset is .Some(_) || c.streams[s].out.done() { return }
     c.streams[s].reset = .Some(code)
+    c.forget_lost(s)
     c.spaces[2].todo.push(.Reset { id })
     c.events.push_back(.Stopped { id, code })
 }
@@ -221,7 +227,15 @@ pub fn Conn.reset(mut c: Conn, id: u64, code: u64, keep: u64 = 0) requires code 
     if !c.streams[s].has_out || c.streams[s].reset is .Some(_) || c.streams[s].out.done() { return }
     if keep > 0 && c.peer.reset_at { c.streams[s].keep = std.num.min(keep, c.streams[s].out.next) }
     c.streams[s].reset = .Some(code)
+    c.forget_lost(s)
     c.spaces[2].todo.push(.Reset { id })
+}
+
+/// After a reset only the bytes to keep are sent again.
+fn Conn.forget_lost(mut c: Conn, s: u64) {
+    if c.streams[s].reset is .None { return }
+    let keep = c.streams[s].keep
+    ranges_sub(mut c.streams[s].out.lost, keep, std.num.max(keep, c.streams[s].out.next))
 }
 
 /// Asks the peer to stop sending; what still comes is thrown away.

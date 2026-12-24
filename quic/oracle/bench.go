@@ -10,7 +10,7 @@ import (
 
 // bench sends one big stream to an echo and back, on loopback.
 func bench() {
-	l := load{1, 200 << 20, 0, 0}
+	l := load{1, 200 << 20, 0, 0, 0}
 	report := func(name string, took time.Duration, err error) {
 		fmt.Printf("%-32s %6.0f MB/s each way %v\n", name, float64(l.size)/1e6/took.Seconds(), err)
 	}
@@ -44,7 +44,7 @@ func bench() {
 
 // benchLoss is the same with 5% loss, reordering and a round trip of 10 ms.
 func benchLoss() {
-	l := load{1, 3 << 20, 0, 0}
+	l := load{1, 3 << 20, 0, 0, 0}
 	f := faults{loss: 0.05, reorder: 0.1, delay: 5 * time.Millisecond}
 	report := func(name string, took time.Duration, err error) {
 		fmt.Printf("%-32s %6.2f MB/s each way %v\n", name, float64(l.size)/1e6/took.Seconds(), err)

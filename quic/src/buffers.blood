@@ -108,11 +108,21 @@ fn RecvBuf.take(mut b: RecvBuf, at: u64, data: [u8]) fails { Fault } {
     if end > b.highest { b.highest = end }
     if end <= b.top { return }
     if at > b.top {
+        // Only what is missing is stored, so that overlapping pieces cannot take more memory than the window.
         let i = b.parts.len()
         while i > 0 && b.parts[i - 1].at > at { i -= 1 }
-        if i > 0 && b.parts[i - 1].at + b.parts[i - 1].data.len() >= end { return }
-        if b.parts.len() >= MAX_PARTS { fail Fault { code: INTERNAL_ERROR, why: "too many gaps in a stream" } }
-        b.parts.insert(i, Part { at, data: std.slice.to_vec(data) }) ?? ()
+        let from = if i > 0 { std.num.max(at, b.parts[i - 1].at + b.parts[i - 1].data.len()) } else { at }
+        while from < end {
+            let stop = if i < b.parts.len() { std.num.min(end, b.parts[i].at) } else { end }
+            if from < stop {
+                if b.parts.len() >= MAX_PARTS { fail Fault { code: INTERNAL_ERROR, why: "too many gaps in a stream" } }
+                b.parts.insert(i, Part { at: from, data: std.slice.to_vec(data[from - at..stop - at]) }) ?? ()
+                i += 1
+            }
+            if i >= b.parts.len() { return }
+            from = b.parts[i].at + b.parts[i].data.len()
+            i += 1
+        }
         return
     }
     b.buf.push_bytes(data[b.top - at..data.len])
