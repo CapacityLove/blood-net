@@ -59,6 +59,10 @@ priv fn bind(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { 
 
 priv fn run(path: str, tun_port: u16) needs { std.sys.Host } fails { wireguard.Malformed, wireguard.Refused, std.Malformed, std.sys.IoError, std.os.Errno } {
     let cfg = wireguard.Config.parse(std.sys.Fs.read_text(path)?)?
+    for p in cfg.peers {
+        // The kernel decides whether an IPv6 socket also takes the IPv4 port, and std cannot ask it not to.
+        if p.endpoint is .Some(e) && e.is_v6() { fail wireguard.Malformed { what: "Endpoint ${e.text()}: this program has only an IPv4 socket" } }
+    }
     let now = std.sys.Clock.now()
     let device = wireguard.Device.new(cfg.device, random32()?, now, std.sys.Clock.wall().ns.to_u64())
     for p in cfg.peers { let _ = device.add_peer(p, now)? }
@@ -80,6 +84,7 @@ priv fn Drive.work(mut d: Drive) needs { std.sys.Host } fails { std.sys.IoError 
     while !d.quit {
         d.act()
         let now = std.sys.Clock.now()
+        d.device.set_clock(now, std.sys.Clock.wall().ns.to_u64())
         let at = d.device.wake_at()
         ready.clear()
         let _ = std.sys.Poll.wait(mut d.poller, mut ready, .Some(std.num.min(at - std.num.min(at, now), 1_000_000_000)))?

@@ -6,6 +6,7 @@ package wgoracle
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"encoding/base64"
@@ -465,6 +466,22 @@ func TestWrongPsk(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The program has only an IPv4 socket and must say so rather than stay silent.
+func TestV6EndpointIsRefused(t *testing.T) {
+	t.Parallel()
+	file := filepath.Join(t.TempDir(), "wg.conf")
+	cfg := "[Interface]\nPrivateKey = " + newKey().b64() + "\n[Peer]\nPublicKey = " + newKey().public().b64() + "\nEndpoint = [::1]:51820\n"
+	if err := os.WriteFile(file, []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, drive, file, "0").CombinedOutput()
+	if exit, ok := err.(*exec.ExitError); !ok || exit.ExitCode() != 1 || !strings.Contains(string(out), "IPv4") {
+		t.Fatalf("%v: %s", err, out)
+	}
 }
 
 // Three key changes started by each side in turn, with packets in between: none may be lost.

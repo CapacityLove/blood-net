@@ -3,6 +3,8 @@ namespace wireguard
 
 struct Letter { to: std.sys.SocketAddr, from: std.sys.SocketAddr, bytes: Vec<u8> }
 
+struct Flight { at: u64, letter: Letter }
+
 struct Lab {
     now: u64 = 1_000_000_000_000,
     ends: Vec<Device> = [],
@@ -12,6 +14,9 @@ struct Lab {
     /// Everything ever sent.
     log: Vec<Letter> = [],
     lose: bool = false,
+    /// How long a datagram is on its way, and those that are.
+    delay: u64 = 0,
+    air: Vec<Flight> = [],
 }
 
 priv fn key(n: u8) -> [u8; 32] { private_key([n; 32]) }
@@ -55,7 +60,8 @@ priv fn Lab.settle(mut l: Lab) {
                     .Send { to, bytes } => {
                         moved = true
                         let from = l.homes[i]
-                        if !l.lose { for j: u64 in 0..2 { if l.homes[j] == to { l.ends[j].datagram(from, bytes, l.now) } } }
+                        if l.delay > 0 { l.air.push(Flight { at: l.now + l.delay, letter: Letter { to, from, bytes: bytes.clone() } }) }
+                        if !l.lose && l.delay == 0 { for j: u64 in 0..2 { if l.homes[j] == to { l.ends[j].datagram(from, bytes, l.now) } } }
                         l.log.push(Letter { to, from, bytes })
                     }
                 }
@@ -71,8 +77,13 @@ priv fn Lab.pass(mut l: Lab, ns: u64) {
     l.settle()
     loop {
         let at = std.num.min(l.ends[0].wake_at(), l.ends[1].wake_at())
+        for f in l.air { at = std.num.min(at, f.at) }
         if at > end { break }
         l.now = std.num.max(l.now, at)
+        while !l.air.is_empty() && l.air[0].at <= l.now {
+            let f = l.air.remove(0) catch { std.NotFound { .. } => break }
+            for j: u64 in 0..2 { if l.homes[j] == f.letter.to { l.ends[j].datagram(f.letter.from, f.letter.bytes, l.now) } }
+        }
         for i: u64 in 0..2 { l.ends[i].wake(l.now) }
         l.settle()
     }
@@ -264,7 +275,7 @@ test "a peer that moves is followed" {
 
 test "both sides start at once" {
     let l = lab(0, 0, 0, 100)?
-    l.ends[1].set_endpoint(0, l.homes[0])
+    l.ends[1].set_endpoint(0, l.homes[0], l.now)
     assert l.ends[0].send(packet(1, 2, 30), l.now)
     assert l.ends[1].send(packet(2, 1, 30), l.now)
     l.pass(12 * SECOND)
@@ -315,4 +326,88 @@ test "each handshake has its own ephemeral key and the seed moves on" {
     assert l.kinds(0) == "124124"
     assert l.log[0].bytes[8..40] != l.log[3].bytes[8..40] && l.log[1].bytes[12..44] != l.log[4].bytes[12..44]
     assert before != middle && middle != l.ends[0].seed
+}
+
+test "persistent keepalives start when the endpoint becomes known" {
+    let l = lab(0, 0, 0, 100)?
+    l.ends[0].remove_peer(0)
+    let id = l.ends[0].add_peer(PeerConfig { public_key: public_key(key(2)), keepalive: 25 }, l.now)?
+    l.pass(60 * SECOND)
+    assert l.log.is_empty()
+    l.ends[0].set_endpoint(id, l.homes[1], l.now)
+    l.settle()
+    assert l.kinds(0) == "124"
+    l.pass(101 * SECOND)
+    assert l.kinds(3) == "4444"
+    // Setting it again does not add another one.
+    l.ends[0].set_endpoint(id, l.homes[1], l.now)
+    l.settle()
+    assert l.kinds(3) == "4444"
+}
+
+test "both sides start at once and their initiations cross" {
+    let l = lab(0, 0, 0, 100)?
+    l.ends[1].set_endpoint(0, l.homes[0], l.now)
+    l.delay = 400_000_000
+    assert l.ends[0].send(packet(1, 2, 30), l.now)
+    assert l.ends[1].send(packet(2, 1, 30), l.now)
+    l.pass(60 * SECOND)
+    assert l.got[0].len() == 1 && l.got[1].len() == 1
+}
+
+test "a clock that was wrong at the start can be put right" {
+    let l = lab(0, 0, 0, 100)?
+    let unix: u64 = 1_700_000_000 * SECOND
+    l.ends[0].rekey(0, l.now)
+    l.settle()
+    assert l.kinds(0) == "124"
+    // This side restarts and believes it is an hour ago.
+    let again = Device.new(DeviceConfig { private_key: key(1) }, [50; 32], l.now, unix - 3600 * SECOND)
+    let id = again.add_peer(PeerConfig { public_key: public_key(key(2)), endpoint: .Some(l.homes[1]), allowed_ips: [Cidr.parse("10.0.0.2")?] }, l.now)?
+    l.ends[0] = again
+    assert l.ends[0].send(packet(1, 2, 30), l.now)
+    l.pass(12 * SECOND)
+    assert l.got[1].is_empty() && l.ends[1].refused() == 3
+    l.ends[0].set_clock(l.now, unix + 12 * SECOND)
+    l.pass(6 * SECOND)
+    assert l.got[1].len() == 1
+    // Going back does not make new initiations look old.
+    l.ends[0].set_clock(l.now, unix - 3600 * SECOND)
+    l.ends[0].rekey(id, l.now + 6 * SECOND)
+    l.settle()
+    let .Some(s) = l.ends[0].stats(id) else { fail Refused {} }
+    assert s.handshakes == 2
+}
+
+test "one burst does not make a device busy for good" {
+    let l = lab(0, 0, 0, 100)?
+    l.ends[0].rekey(0, l.now)
+    l.settle()
+    // Repeats have a valid mac1, so they count as handshakes.
+    let first = l.log[0].bytes.clone()
+    let at = l.log.len()
+    for _ in 0..200 { l.ends[1].datagram(l.homes[0], first, l.now) }
+    l.settle()
+    assert l.log.len() - at == 101 && l.log[at].bytes[0] == 3
+    let quiet = l.log.len()
+    for _ in 0..10 {
+        l.now += SECOND + SECOND / 10
+        l.ends[1].datagram(l.homes[0], first, l.now)
+        l.settle()
+        assert l.log.len() == quiet
+    }
+}
+
+test "padding stays within the MTU" {
+    let l = lab(0, 0, 0, 100)?
+    assert l.ends[0].send(packet(1, 2, 0), l.now)
+    l.settle()
+    for (mtu, size, want): (u64, u64, u64) in [(1420u64, 1420u64, 1420u64), (1420, 1410, 1420), (1420, 1400, 1408), (1420, 1500, 1500), (1420, 1430, 1436), (1420, 2830, 2840), (0, 1420, 1424), (1280, 1280, 1280)] {
+        l.ends[0].mtu = mtu
+        let at = l.log.len()
+        assert l.ends[0].send(packet(1, 2, size - 20), l.now)
+        l.settle()
+        assert l.log[at].bytes.len() == want + TRANSPORT_LEN
+        assert l.got[1][l.got[1].len() - 1].len() == size
+    }
 }

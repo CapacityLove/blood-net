@@ -23,6 +23,7 @@ for p in cfg.peers { let _ = device.add_peer(p, now)? }
 device.send(ip_packet, now)                                   // an IP packet to encrypt; false if no peer has this address
 device.datagram(from, bytes, now)                             // what the UDP socket received
 if now >= device.wake_at() { device.wake(now) }               // the timers
+device.set_clock(now, unix_ns)                                // from time to time, see below
 
 while device.poll() is .Some(a) {                             // after each of the calls above
     match move a {
@@ -33,7 +34,9 @@ while device.poll() is .Some(a) {                             // after each of t
 ```
 
 `seed` is 32 random bytes from the OS. Never use one twice: all ephemeral keys come from it. `now` is a monotonic clock in
-nanoseconds, `unix_ns` the wall clock at the same moment.
+nanoseconds, `unix_ns` the wall clock at the same moment. Handshakes carry the wall clock and a peer refuses one that is not later
+than the last, so keep telling the device with `set_clock`: a machine may start with a wrong clock and correct it afterwards.
+`DeviceConfig.mtu`, 1420 unless you change it, only limits padding; larger packets are still sent.
 
 [`drive/src/main.blood`](drive/src/main.blood) is a complete program with a poll loop. It passes IP packets through a local UDP port
 where a TUN device would be:
@@ -47,7 +50,7 @@ blood build wgdrive.main -o wgdrive
 ## API
 
 - `Config.parse`, `parse_key`, `key_text`, `private_key(random)`, `public_key(private)`, `Cidr.parse`.
-- `Device.new`, `add_peer`, `remove_peer`, `set_endpoint`, `allow`, `rekey`, `stats`, `refused`, `public_key`.
+- `Device.new`, `add_peer`, `remove_peer`, `set_endpoint`, `allow`, `set_clock`, `rekey`, `stats`, `refused`, `public_key`.
 - `Device.send`, `datagram`, `wake_at`, `wake`, `poll`.
 
 Everything else that is `pub` is shared between the package's files or used to compare primitives, and may change.
@@ -80,8 +83,12 @@ Everything else that is `pub` is shared between the package's files or used to c
 - `wg-quick` settings (`Address`, `DNS`, `MTU`, `PostUp`): `Config.parse` refuses them. `FwMark` and ECN are not there either.
 - A limit per source address: under a flood from an address that has proved itself with a cookie, every initiation costs an
   X25519 operation.
-- Hiding everything secret in memory: session keys, preshared keys and intermediate values are overwritten, but copies the
-  compiler makes are not under control. Whether the code runs in constant time has not been measured.
+- Hiding everything secret in memory. Overwritten after use: session keys, a peer's preshared key when it is removed, and in a
+  handshake the ephemeral key, the chaining key, the shared secrets and the keys derived from them. Not overwritten: copies the
+  compiler makes when a value is passed or returned, what `std.crypto` leaves on the stack, `Config` and its keys, packets, and the
+  `Device`'s own key, seed and peers when the `Device` is dropped. Whether the code runs in constant time has not been measured.
+- IPv6 endpoints in `wgdrive`: it has only an IPv4 socket and refuses such a configuration. The package itself takes addresses of
+  both kinds.
 - Numbers of removed peers are not reused, so a program that keeps adding and removing peers grows slowly.
 
 ## Testing
@@ -91,7 +98,8 @@ Everything else that is `pub` is shared between the package's files or used to c
 ./check.sh long    # also waits for the 120 s timers in real time
 ```
 
-It needs no root. The unit tests run two devices against a made-up clock: every timer, simultaneous starts, repeated messages,
+It needs no root. The unit tests run two devices against a made-up clock: every timer, simultaneous starts (also over a slow path), a wrong clock, a burst of handshakes,
+padding, repeated messages,
 every single-bit change (except in
 `mac2`, which nobody reads unless busy) and every shortened version of real messages. Then `oracle` runs `wgdrive` against
 `golang.zx2c4.com/wireguard` (version in `oracle/go.mod`), with each side starting the connection, through a UDP relay in the test:
@@ -104,7 +112,7 @@ every single-bit change (except in
 - both sides changing ports; cookies in both directions; eight peers and a forged inner address;
 - TCP of gVisor's network stack through the tunnel, 20 MB each way, and 2 MB each way with loss.
 
-Not tested: the kernel's WireGuard, WireGuard over IPv6 between hosts, a real network, other systems than Linux on x86-64.
+Not tested: the kernel's WireGuard, IPv6 between the endpoints, a real network, other systems than Linux on x86-64.
 
 ## Speed
 

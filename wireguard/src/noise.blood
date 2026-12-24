@@ -15,6 +15,12 @@ pub struct Refused {}
 /// Three 32-byte outputs of HKDF over HMAC-BLAKE2s.
 pub struct Derived { pub a: [u8; 32], pub b: [u8; 32], pub c: [u8; 32] }
 
+fn Derived.wipe(mut d: Derived) {
+    std.mem.volatile_zero(mut d.a)
+    std.mem.volatile_zero(mut d.b)
+    std.mem.volatile_zero(mut d.c)
+}
+
 priv fn hash2(a: [u8], b: [u8]) -> [u8; 32] {
     let h = std.crypto.Blake2s.new()
     h.update(a)
@@ -125,13 +131,41 @@ fn Noise.new(responder: [u8; 32]) -> Noise {
     Noise { chain, hash: hash2(hash2(chain, "WireGuard v1 zx2c4 Jason@zx2c4.com"), responder) }
 }
 
-fn Noise.mix(mut n: Noise, input: [u8; 32]) { n.chain = derive(n.chain, input).a }
+fn Noise.wipe(mut n: Noise) {
+    std.mem.volatile_zero(mut n.chain)
+    std.mem.volatile_zero(mut n.hash)
+}
+
+fn Noise.mix(mut n: Noise, input: [u8; 32]) {
+    let d = derive(n.chain, input)
+    n.chain = d.a
+    d.wipe()
+}
+
+/// Mixes the shared secret of two keys in.
+fn Noise.mix_shared(mut n: Noise, private: [u8; 32], public: [u8; 32]) fails { Refused } {
+    let s = shared(private, public)?
+    n.mix(s)
+    std.mem.volatile_zero(mut s)
+}
+
+/// Mixes the preshared key in and gives the key of the response's only field.
+fn Noise.mix_psk(mut n: Noise, psk: [u8; 32]) -> [u8; 32] {
+    let d = derive(n.chain, psk)
+    n.chain = d.a
+    n.hash = hash2(n.hash, d.b)
+    let k = d.c
+    d.wipe()
+    k
+}
 
 /// Mixes a shared secret in and gives the key for the next field.
 fn Noise.key(mut n: Noise, input: [u8; 32]) -> [u8; 32] {
     let d = derive(n.chain, input)
     n.chain = d.a
-    d.b
+    let k = d.b
+    d.wipe()
+    k
 }
 
 fn Noise.seal(mut n: Noise, key: [u8; 32], plain: [u8], mut out: std.bytes.Bytes) {
@@ -159,14 +193,24 @@ fn Identity.new(private: [u8; 32]) -> Identity {
 
 /// An initiation waiting for its response.
 @derive(Copy)
-priv struct Offer { priv noise: Noise, priv ephemeral: [u8; 32] }
+struct Offer { priv noise: Noise, priv ephemeral: [u8; 32] }
+
+fn Offer.wipe(mut o: Offer) {
+    o.noise.wipe()
+    std.mem.volatile_zero(mut o.ephemeral)
+}
 
 /// The keys of one session.
 @derive(Copy)
-priv struct Keys { priv send: [u8; 32], priv recv: [u8; 32] }
+struct Keys { priv send: [u8; 32], priv recv: [u8; 32] }
 
-/// What a valid initiation says. The timestamp has to be checked against the last one of this peer.
-priv struct Initiation { priv sender: u32, priv static: [u8; 32], priv ephemeral: [u8; 32], priv stamp: [u8; 12], priv noise: Noise }
+fn Keys.wipe(mut k: Keys) {
+    std.mem.volatile_zero(mut k.send)
+    std.mem.volatile_zero(mut k.recv)
+}
+
+/// An initiation whose sender's key is decrypted but not proved yet: `read_stamp` does that.
+priv struct Initiation { priv sender: u32, priv static: [u8; 32], priv ephemeral: [u8; 32], priv noise: Noise }
 
 /// Writes an initiation up to its MACs.
 priv fn write_initiation(me: Identity, peer: [u8; 32], static_shared: [u8; 32], ephemeral: [u8; 32], index: u32, stamp: [u8; 12], mut out: std.bytes.Bytes) -> Offer fails { Refused } {
@@ -177,9 +221,17 @@ priv fn write_initiation(me: Identity, peer: [u8; 32], static_shared: [u8; 32], 
     out.push_bytes(public)
     n.mix(public)
     n.hash = hash2(n.hash, public)
-    n.seal(n.key(shared(ephemeral, peer)?), me.public, mut out)
-    n.seal(n.key(static_shared), stamp, mut out)
-    Offer { noise: n, ephemeral }
+    let secret = shared(ephemeral, peer)?
+    let first = n.key(secret)
+    n.seal(first, me.public, mut out)
+    let second = n.key(static_shared)
+    n.seal(second, stamp, mut out)
+    std.mem.volatile_zero(mut secret)
+    std.mem.volatile_zero(mut first)
+    std.mem.volatile_zero(mut second)
+    let o = Offer { noise: n, ephemeral }
+    n.wipe()
+    o
 }
 
 priv fn read_initiation(me: Identity, msg: [u8]) -> Initiation fails { Refused } requires msg.len == INITIATION_LEN {
@@ -187,21 +239,31 @@ priv fn read_initiation(me: Identity, msg: [u8]) -> Initiation fails { Refused }
     let public = array32(msg[8..40])
     n.mix(public)
     n.hash = hash2(n.hash, public)
-    let plain = std.bytes.Bytes.with_capacity(64)
-    let first = n.key(shared(me.private, public)?)
+    defer n.wipe()
+    let plain = std.bytes.Bytes.with_capacity(32)
+    let secret = shared(me.private, public)?
+    let first = n.key(secret)
+    defer std.mem.volatile_zero(mut first)
+    std.mem.volatile_zero(mut secret)
     n.open(first, msg[40..88], mut plain)?
-    let static = array32(plain.view_of())
-    let second = n.key(shared(me.private, static)?)
-    plain.clear()
-    n.open(second, msg[88..116], mut plain)?
+    Initiation { sender: std.bytes.load_u32_le(msg, 4), static: array32(plain.view_of()), ephemeral: public, noise: n }
+}
+
+/// The timestamp, which only the owner of the sender's key can have written. It has to be later than the last one of this peer.
+priv fn read_stamp(mut i: Initiation, static_shared: [u8; 32], msg: [u8]) -> [u8; 12] fails { Refused } requires msg.len == INITIATION_LEN {
+    let k = i.noise.key(static_shared)
+    defer std.mem.volatile_zero(mut k)
+    let plain = std.bytes.Bytes.with_capacity(12)
+    i.noise.open(k, msg[88..116], mut plain)?
     let stamp: [u8; 12] = [0; 12]
     let _ = std.slice.copy_bytes(mut stamp, plain.view_of())
-    Initiation { sender: std.bytes.load_u32_le(msg, 4), static, ephemeral: public, stamp, noise: n }
+    stamp
 }
 
 /// Writes a response up to its MACs. The initiator sends with the first key.
 priv fn write_response(i: Initiation, psk: [u8; 32], ephemeral: [u8; 32], index: u32, mut out: std.bytes.Bytes) -> Keys fails { Refused } {
     let n = i.noise
+    defer n.wipe()
     let public = std.crypto.x25519_public(ephemeral)
     out.push_u32_le(2)
     out.push_u32_le(index)
@@ -209,30 +271,33 @@ priv fn write_response(i: Initiation, psk: [u8; 32], ephemeral: [u8; 32], index:
     out.push_bytes(public)
     n.mix(public)
     n.hash = hash2(n.hash, public)
-    n.mix(shared(ephemeral, i.ephemeral)?)
-    n.mix(shared(ephemeral, i.static)?)
-    let d = derive(n.chain, psk)
-    n.chain = d.a
-    n.hash = hash2(n.hash, d.b)
-    n.seal(d.c, "", mut out)
+    n.mix_shared(ephemeral, i.ephemeral)?
+    n.mix_shared(ephemeral, i.static)?
+    let last = n.mix_psk(psk)
+    n.seal(last, "", mut out)
+    std.mem.volatile_zero(mut last)
     let k = derive(n.chain, "")
-    Keys { send: k.b, recv: k.a }
+    let keys = Keys { send: k.b, recv: k.a }
+    k.wipe()
+    keys
 }
 
 priv fn read_response(me: Identity, offer: Offer, psk: [u8; 32], msg: [u8]) -> Keys fails { Refused } requires msg.len == RESPONSE_LEN {
     let n = offer.noise
+    defer n.wipe()
     let public = array32(msg[12..44])
     n.mix(public)
     n.hash = hash2(n.hash, public)
-    n.mix(shared(offer.ephemeral, public)?)
-    n.mix(shared(me.private, public)?)
-    let d = derive(n.chain, psk)
-    n.chain = d.a
-    n.hash = hash2(n.hash, d.b)
+    n.mix_shared(offer.ephemeral, public)?
+    n.mix_shared(me.private, public)?
+    let last = n.mix_psk(psk)
+    defer std.mem.volatile_zero(mut last)
     let none = std.bytes.Bytes.new()
-    n.open(d.c, msg[44..60], mut none)?
+    n.open(last, msg[44..60], mut none)?
     let k = derive(n.chain, "")
-    Keys { send: k.a, recv: k.b }
+    let keys = Keys { send: k.a, recv: k.b }
+    k.wipe()
+    keys
 }
 
 /// TAI64N. The low bits are cleared, as other implementations do, so that the clock says less about this machine.
