@@ -1,0 +1,7 @@
+/// WireGuard over a real UDP socket. There is no TUN device: IP packets come and go through a second, local UDP socket.
+Package {
+    name: "wgdrive"
+    src: "src"
+    entry: "wgdrive.main"
+    deps: [Dep { name: "wireguard" }]
+}

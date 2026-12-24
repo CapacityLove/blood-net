@@ -1,0 +1,77 @@
+/// Known answers, the replay window, address blocks and the configuration format.
+namespace wireguard
+
+test "HChaCha20 of draft-irtf-cfrg-xchacha-03, 2.2.1" {
+    let k = array32([i.to_u8() for i in 0u64..32])
+    let nonce = std.enc.hex_decode_vec("000000090000004a0000000031415927")?
+    assert std.enc.hex_str(hchacha(k, nonce)) == "82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc"
+}
+
+test "timestamps" {
+    assert std.enc.hex_str(tai64n(1_700_000_000_999_999_999)) == "400000006553f10a3b000000"
+    assert later([1; 12], [0; 12]) && !later([1; 12], [1; 12]) && !later([0; 12], [1; 12])
+}
+
+test "every counter is accepted once and old ones are not" {
+    let r = Replay.new()
+    for c: u64 in [0u64, 1, 5, 4, 3, 100, 99, 64, 63, 8127] { assert r.accept(c); assert !r.accept(c) }
+    // 8128 is one more than the window behind 16256.
+    assert r.accept(16_256) && r.accept(8_128) && !r.accept(8_127) && !r.accept(7_000)
+    assert r.accept(1_000_000) && !r.accept(16_256) && r.accept(999_999)
+    // Nothing is left of what was in the ring before.
+    for c in 1_000_000 - REPLAY_WINDOW..999_999 { assert r.accept(c) }
+}
+
+test "address blocks" {
+    let r = Routes {}
+    r.add(Cidr.parse("0.0.0.0/0")?, 1)
+    r.add(Cidr.parse("10.1.2.3/8")?, 2)
+    r.add(Cidr.parse("10.1.0.0/20")?, 3)
+    r.add(Cidr.parse("10.1.1.1")?, 4)
+    r.add(Cidr.parse("fd00::/9")?, 5)
+    for (ip, want): (str, u64) in [("1.1.1.1", 1u64), ("10.200.0.1", 2), ("10.1.15.255", 3), ("10.1.16.0", 2), ("10.1.1.1", 4)] {
+        assert r.find(false, std.sys.Ipv4Addr.parse(ip)?.octets()) == .Some(want)
+    }
+    assert r.find(true, std.sys.Ipv6Addr.parse("fd7f::1")?.octets()) == .Some(5)
+    assert r.find(true, std.sys.Ipv6Addr.parse("fd80::1")?.octets()) is .None
+    // The same block moves to the new owner.
+    r.add(Cidr.parse("10.0.0.0/8")?, 6)
+    assert r.find(false, [10u8, 200, 0, 1]) == .Some(6)
+    r.drop_peer(6)
+    assert r.find(false, [10u8, 200, 0, 1]) == .Some(1)
+    for bad in ["", "10.0.0.0/33", "fd00::/129", "10.0.0/8", "10.0.0.0/", "10.0.0.0/-1", "x"] { assert (try Cidr.parse(bad)) is .Err(_) }
+}
+
+test "IP headers" {
+    assert header("") is .None && header(Vec.filled<u8>(40, 0x45)) is .None
+    let six = Vec.filled<u8>(48, 0)
+    six[0] = 0x60
+    six[5] = 8
+    let .Some(h) = header(six) else { fail Refused {} }
+    assert h.v6 && h.len == 48
+    six[5] = 9
+    assert header(six) is .None
+}
+
+test "configuration" {
+    let k = key_text(private_key([5; 32]))
+    let c = Config.parse("""
+[Interface]
+PrivateKey = $k
+ListenPort = 51820 # a comment
+[Peer]
+PublicKey = $k
+PresharedKey = $k
+Endpoint = 192.0.2.1:51820
+AllowedIPs = 10.0.0.2/32, fd00::2/128
+PersistentKeepalive = 25
+[Peer]
+PublicKey=$k
+""")?
+    assert c.port == 51820 && c.peers.len() == 2 && c.peers[0].allowed_ips.len() == 2 && c.peers[0].keepalive == 25
+    assert c.peers[0].preshared_key == private_key([5; 32]) && c.peers[0].endpoint is .Some(_) && c.peers[1].endpoint is .None
+    for bad in ["", "[Interface]", "[Interface]\nPrivateKey = abc", "[Interface]\nPrivateKey = $k\n[Peer]", "[Interface]\nPrivateKey = $k\nAddress = 10.0.0.1/24",
+        "[Interface]\nPrivateKey = $k\nListenPort = 65536", "PublicKey = $k", "[Interface]\nPrivateKey"] {
+        assert (try Config.parse(bad)) is .Err(_)
+    }
+}

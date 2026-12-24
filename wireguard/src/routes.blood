@@ -1,0 +1,87 @@
+/// Allowed IPs: which peer a destination belongs to, and which sources a peer may use.
+namespace wireguard
+
+/// A block of addresses, for example `10.0.0.0/8` or `fd00::/64`.
+@derive(Copy)
+pub struct Cidr { priv v6: bool, priv addr: [u8; 16], priv bits: u64 }
+
+/// The text is not an address block or a configuration.
+pub struct Malformed { pub what: str }
+
+/// Reads `address/bits`; without `/bits` it is one address. Bits after the prefix are cleared.
+pub fn Cidr.parse(text: str) -> Cidr fails { Malformed } {
+    let slash = text.find("/") catch { std.NotFound { .. } => text.len() }
+    let ip = std.sys.IpAddr.parse(text[0..slash]) catch { std.Malformed { .. } => fail Malformed { what: text.clone() } }
+    let c = Cidr { v6: false, addr: [0; 16], bits: 32 }
+    match ip {
+        .V4(a) => { let _ = std.slice.copy_bytes(mut c.addr[0..4], a.octets()) }
+        .V6(a) => {
+            c.addr = a.octets()
+            c.v6 = true
+            c.bits = 128
+        }
+    }
+    if slash < text.len() {
+        let bits = std.num.parse_u64(text[slash + 1..text.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => fail Malformed { what: text.clone() } }
+        if bits > c.bits { fail Malformed { what: text.clone() } }
+        c.bits = bits
+    }
+    for i: u64 in 0..16 {
+        let keep = c.bits - std.num.min(c.bits, 8 * i)
+        if keep < 8 { c.addr[i] = c.addr[i] & (((0xff00u32 >> keep.to_u32()) & 0xff).to_u8()) }
+    }
+    c
+}
+
+struct Route { priv to: Cidr, priv peer: u64 }
+
+priv fn covers(c: Cidr, v6: bool, addr: [u8]) -> bool {
+    if c.v6 != v6 || addr.len < if v6 { 16u64 } else { 4u64 } { return false }
+    let whole = c.bits / 8
+    for i in 0..whole { if c.addr[i] != addr[i] { return false } }
+    let rest = c.bits % 8
+    rest == 0 || (c.addr[whole] ^ addr[whole]) >> (8 - rest).to_u8() == 0
+}
+
+/// Routes with the longest prefix first, so the first match wins. The search is linear.
+struct Routes { priv list: Vec<Route> = [] }
+
+/// A block belongs to one peer: adding it again moves it.
+pub fn Routes.add(mut r: Routes, to: Cidr, peer: u64) {
+    let at = r.list.len()
+    for i in 0..r.list.len() {
+        let x = r.list[i].to
+        if x.bits == to.bits && x.v6 == to.v6 && x.addr == to.addr {
+            r.list[i].peer = peer
+            return
+        }
+        if x.bits < to.bits && at == r.list.len() { at = i }
+    }
+    r.list.insert(at, Route { to, peer }) catch { std.NotFound { .. } => assert false }
+}
+
+pub fn Routes.drop_peer(mut r: Routes, peer: u64) { r.list.retain() { x => x.peer != peer } }
+
+pub fn Routes.find(r: Routes, v6: bool, addr: [u8]) -> Option<u64> {
+    for x in r.list { if covers(x.to, v6, addr) { return .Some(x.peer) } }
+    .None
+}
+
+/// What a device needs to know about an IP packet.
+@derive(Copy)
+struct Header { priv v6: bool, priv src: u64, priv dst: u64, priv width: u64, priv len: u64 }
+
+/// Reads the addresses and the length; `None` if this is not a whole IP packet. Bytes after `len` are padding.
+priv fn header(p: [u8]) -> Option<Header> {
+    if p.len >= 20 && p[0] >> 4 == 4 {
+        let len = std.bytes.load_u16_be(p, 2).to_u64()
+        if len < 20 || len > p.len { return .None }
+        return .Some(Header { v6: false, src: 12, dst: 16, width: 4, len })
+    }
+    if p.len >= 40 && p[0] >> 4 == 6 {
+        let len = 40 + std.bytes.load_u16_be(p, 4).to_u64()
+        if len > p.len { return .None }
+        return .Some(Header { v6: true, src: 8, dst: 24, width: 16, len })
+    }
+    .None
+}

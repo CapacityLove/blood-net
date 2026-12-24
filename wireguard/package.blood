@@ -1,0 +1,6 @@
+/// The WireGuard protocol without I/O: datagrams, IP packets and time go in, datagrams and IP packets come out.
+Package {
+    name: "wireguard"
+    src: "src"
+    caps: []
+}

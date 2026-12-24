@@ -1,0 +1,314 @@
+/// Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s as WireGuard uses it (https://www.wireguard.com/papers/wireguard.pdf, section 5.4).
+///
+/// EARLY and UNAUDITED: do not protect anything of value with it.
+namespace wireguard
+
+const INITIATION_LEN: u64 = 148
+const RESPONSE_LEN: u64 = 92
+const COOKIE_LEN: u64 = 64
+/// The header of a transport message and its tag: also the length of a keepalive.
+const TRANSPORT_LEN: u64 = 32
+
+/// A message that is malformed, forged or cannot be used. Such a message changes nothing.
+pub struct Refused {}
+
+/// Three 32-byte outputs of HKDF over HMAC-BLAKE2s.
+pub struct Derived { pub a: [u8; 32], pub b: [u8; 32], pub c: [u8; 32] }
+
+fn Derived.wipe(mut d: Derived) {
+    std.mem.volatile_zero(mut d.a)
+    std.mem.volatile_zero(mut d.b)
+    std.mem.volatile_zero(mut d.c)
+}
+
+priv fn hash2(a: [u8], b: [u8]) -> [u8; 32] {
+    let h = std.crypto.Blake2s.new()
+    h.update(a)
+    h.update(b)
+    h.finish()
+}
+
+/// HMAC-BLAKE2s-256 of `a || b`; the key is 32 bytes everywhere in WireGuard.
+priv fn hmac(key: [u8; 32], a: [u8], b: [u8]) -> [u8; 32] {
+    let pad: [u8; 64] = [0x36; 64]
+    for i in 0..32 { pad[i] = key[i] ^ 0x36 }
+    let h = std.crypto.Blake2s.new()
+    h.update(pad)
+    h.update(a)
+    h.update(b)
+    let inner = h.finish()
+    for i in 0..64 { pad[i] = pad[i] ^ 0x36 ^ 0x5c }
+    let out = hash2(pad, inner)
+    std.mem.volatile_zero(mut pad)
+    std.mem.volatile_zero(mut inner)
+    out
+}
+
+/// KDF3 of the paper; KDF1 and KDF2 are its first outputs.
+pub fn derive(key: [u8; 32], input: [u8]) -> Derived {
+    let t = hmac(key, input, "")
+    let a = hmac(t, [1u8], "")
+    let b = hmac(t, a, [2u8])
+    let c = hmac(t, b, [3u8])
+    std.mem.volatile_zero(mut t)
+    Derived { a, b, c }
+}
+
+/// The 16-byte keyed BLAKE2s used for mac1, mac2 and cookies.
+priv fn mac16(key: [u8], data: [u8]) -> [u8; 16] requires key.len <= 32 {
+    let out: [u8; 16] = [0; 16]
+    try { std.crypto.blake2s_keyed_into(key, data, mut out)? } catch { std.crypto.Blake2sError.InvalidKeyLength | std.crypto.Blake2sError.InvalidOutputLength => assert false }
+    out
+}
+
+/// The key and nonce of the inner ChaCha20 for a 24-byte nonce (draft-irtf-cfrg-xchacha-03, 2.2). `chacha20_block` adds the
+/// initial state to its output, HChaCha20 does not, so the known words are subtracted again.
+@overflow(wrap)
+priv fn hchacha(key: [u8; 32], nonce: [u8]) -> [u8; 32] requires nonce.len >= 16 {
+    let short: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut short, nonce[4..16])
+    let block: [u8; 64] = [0; 64]
+    std.crypto.chacha20_block(key, std.bytes.load_u32_le(nonce, 0), short, mut block)
+    let out: [u8; 32] = [0; 32]
+    let fixed: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+    for i: u64 in 0..4 {
+        std.bytes.store_u32_le_slice(mut out, 4 * i, std.bytes.load_u32_le(block, 4 * i) - fixed[i])
+        std.bytes.store_u32_le_slice(mut out, 16 + 4 * i, std.bytes.load_u32_le(block, 48 + 4 * i) - std.bytes.load_u32_le(nonce, 4 * i))
+    }
+    std.mem.volatile_zero(mut block)
+    out
+}
+
+priv fn xnonce(nonce: [u8]) -> [u8; 12] requires nonce.len == 24 {
+    let out: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut out[4..12], nonce[16..24])
+    out
+}
+
+/// XChaCha20-Poly1305, which only cookie replies use.
+pub fn xseal(key: [u8; 32], nonce: [u8], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) requires nonce.len == 24 {
+    seal(hchacha(key, nonce), xnonce(nonce), aad, plain, mut out)
+}
+
+pub fn xopen(key: [u8; 32], nonce: [u8], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { Refused } requires nonce.len == 24 {
+    open(hchacha(key, nonce), xnonce(nonce), aad, sealed, mut out)?
+}
+
+priv fn seal(key: [u8; 32], nonce: [u8; 12], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) {
+    try { std.crypto.chacha20_poly1305_seal(key, nonce, aad, plain, mut out)? } catch { std.crypto.AeadSealError.InputTooLong => assert false }
+}
+
+priv fn open(key: [u8; 32], nonce: [u8; 12], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { Refused } {
+    try { std.crypto.chacha20_poly1305_open(key, nonce, aad, sealed, mut out)? } catch {
+        std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => fail Refused {}
+    }
+}
+
+/// The nonce of transport message `counter`.
+priv fn nonce_of(counter: u64) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    std.bytes.store_u64_le_slice(mut n, 4, counter)
+    n
+}
+
+priv fn array32(s: [u8]) -> [u8; 32] requires s.len == 32 {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, s)
+    out
+}
+
+/// Diffie-Hellman; a key of low order is refused.
+priv fn shared(private: [u8; 32], public: [u8; 32]) -> [u8; 32] fails { Refused } {
+    std.crypto.x25519_shared(private, public) catch { std.crypto.X25519Error.LowOrderPoint => fail Refused {} }
+}
+
+/// The running state of a handshake: the chaining key and the transcript hash.
+@derive(Copy)
+struct Noise { priv chain: [u8; 32], priv hash: [u8; 32] }
+
+fn Noise.new(responder: [u8; 32]) -> Noise {
+    let chain = std.crypto.blake2s_256("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s")
+    Noise { chain, hash: hash2(hash2(chain, "WireGuard v1 zx2c4 Jason@zx2c4.com"), responder) }
+}
+
+fn Noise.wipe(mut n: Noise) {
+    std.mem.volatile_zero(mut n.chain)
+    std.mem.volatile_zero(mut n.hash)
+}
+
+fn Noise.mix(mut n: Noise, input: [u8; 32]) {
+    let d = derive(n.chain, input)
+    n.chain = d.a
+    d.wipe()
+}
+
+/// Mixes the shared secret of two keys in.
+fn Noise.mix_shared(mut n: Noise, private: [u8; 32], public: [u8; 32]) fails { Refused } {
+    let s = shared(private, public)?
+    n.mix(s)
+    std.mem.volatile_zero(mut s)
+}
+
+/// Mixes the preshared key in and gives the key of the response's only field.
+fn Noise.mix_psk(mut n: Noise, psk: [u8; 32]) -> [u8; 32] {
+    let d = derive(n.chain, psk)
+    n.chain = d.a
+    n.hash = hash2(n.hash, d.b)
+    let k = d.c
+    d.wipe()
+    k
+}
+
+/// Mixes a shared secret in and gives the key for the next field.
+fn Noise.key(mut n: Noise, input: [u8; 32]) -> [u8; 32] {
+    let d = derive(n.chain, input)
+    n.chain = d.a
+    let k = d.b
+    d.wipe()
+    k
+}
+
+fn Noise.seal(mut n: Noise, key: [u8; 32], plain: [u8], mut out: std.bytes.Bytes) {
+    let at = out.len()
+    seal(key, [0; 12], n.hash, plain, mut out)
+    n.hash = hash2(n.hash, out.view_of()[at..out.len()])
+}
+
+fn Noise.open(mut n: Noise, key: [u8; 32], sealed: [u8], mut plain: std.bytes.Bytes) fails { Refused } {
+    open(key, [0; 12], n.hash, sealed, mut plain)?
+    n.hash = hash2(n.hash, sealed)
+}
+
+/// Who this side is, and what it derives from that once.
+struct Identity { priv private: [u8; 32], priv public: [u8; 32], priv mac_key: [u8; 32], priv cookie_key: [u8; 32] }
+
+priv fn mac_key(public: [u8; 32]) -> [u8; 32] { hash2("mac1----", public) }
+
+priv fn cookie_key(public: [u8; 32]) -> [u8; 32] { hash2("cookie--", public) }
+
+fn Identity.new(private: [u8; 32]) -> Identity {
+    let public = std.crypto.x25519_public(private)
+    Identity { private, public, mac_key: mac_key(public), cookie_key: cookie_key(public) }
+}
+
+/// An initiation waiting for its response.
+@derive(Copy)
+struct Offer { priv noise: Noise, priv ephemeral: [u8; 32] }
+
+fn Offer.wipe(mut o: Offer) {
+    o.noise.wipe()
+    std.mem.volatile_zero(mut o.ephemeral)
+}
+
+/// The keys of one session.
+@derive(Copy)
+struct Keys { priv send: [u8; 32], priv recv: [u8; 32] }
+
+fn Keys.wipe(mut k: Keys) {
+    std.mem.volatile_zero(mut k.send)
+    std.mem.volatile_zero(mut k.recv)
+}
+
+/// An initiation whose sender's key is decrypted but not proved yet: `read_stamp` does that.
+priv struct Initiation { priv sender: u32, priv static: [u8; 32], priv ephemeral: [u8; 32], priv noise: Noise }
+
+/// Writes an initiation up to its MACs.
+priv fn write_initiation(me: Identity, peer: [u8; 32], static_shared: [u8; 32], ephemeral: [u8; 32], index: u32, stamp: [u8; 12], mut out: std.bytes.Bytes) -> Offer fails { Refused } {
+    let n = Noise.new(peer)
+    let public = std.crypto.x25519_public(ephemeral)
+    out.push_u32_le(1)
+    out.push_u32_le(index)
+    out.push_bytes(public)
+    n.mix(public)
+    n.hash = hash2(n.hash, public)
+    let secret = shared(ephemeral, peer)?
+    let first = n.key(secret)
+    n.seal(first, me.public, mut out)
+    let second = n.key(static_shared)
+    n.seal(second, stamp, mut out)
+    std.mem.volatile_zero(mut secret)
+    std.mem.volatile_zero(mut first)
+    std.mem.volatile_zero(mut second)
+    let o = Offer { noise: n, ephemeral }
+    n.wipe()
+    o
+}
+
+priv fn read_initiation(me: Identity, msg: [u8]) -> Initiation fails { Refused } requires msg.len == INITIATION_LEN {
+    let n = Noise.new(me.public)
+    let public = array32(msg[8..40])
+    n.mix(public)
+    n.hash = hash2(n.hash, public)
+    defer n.wipe()
+    let plain = std.bytes.Bytes.with_capacity(32)
+    let secret = shared(me.private, public)?
+    let first = n.key(secret)
+    defer std.mem.volatile_zero(mut first)
+    std.mem.volatile_zero(mut secret)
+    n.open(first, msg[40..88], mut plain)?
+    Initiation { sender: std.bytes.load_u32_le(msg, 4), static: array32(plain.view_of()), ephemeral: public, noise: n }
+}
+
+/// The timestamp, which only the owner of the sender's key can have written. It has to be later than the last one of this peer.
+priv fn read_stamp(mut i: Initiation, static_shared: [u8; 32], msg: [u8]) -> [u8; 12] fails { Refused } requires msg.len == INITIATION_LEN {
+    let k = i.noise.key(static_shared)
+    defer std.mem.volatile_zero(mut k)
+    let plain = std.bytes.Bytes.with_capacity(12)
+    i.noise.open(k, msg[88..116], mut plain)?
+    let stamp: [u8; 12] = [0; 12]
+    let _ = std.slice.copy_bytes(mut stamp, plain.view_of())
+    stamp
+}
+
+/// Writes a response up to its MACs. The initiator sends with the first key.
+priv fn write_response(i: Initiation, psk: [u8; 32], ephemeral: [u8; 32], index: u32, mut out: std.bytes.Bytes) -> Keys fails { Refused } {
+    let n = i.noise
+    defer n.wipe()
+    let public = std.crypto.x25519_public(ephemeral)
+    out.push_u32_le(2)
+    out.push_u32_le(index)
+    out.push_u32_le(i.sender)
+    out.push_bytes(public)
+    n.mix(public)
+    n.hash = hash2(n.hash, public)
+    n.mix_shared(ephemeral, i.ephemeral)?
+    n.mix_shared(ephemeral, i.static)?
+    let last = n.mix_psk(psk)
+    n.seal(last, "", mut out)
+    std.mem.volatile_zero(mut last)
+    let k = derive(n.chain, "")
+    let keys = Keys { send: k.b, recv: k.a }
+    k.wipe()
+    keys
+}
+
+priv fn read_response(me: Identity, offer: Offer, psk: [u8; 32], msg: [u8]) -> Keys fails { Refused } requires msg.len == RESPONSE_LEN {
+    let n = offer.noise
+    defer n.wipe()
+    let public = array32(msg[12..44])
+    n.mix(public)
+    n.hash = hash2(n.hash, public)
+    n.mix_shared(offer.ephemeral, public)?
+    n.mix_shared(me.private, public)?
+    let last = n.mix_psk(psk)
+    defer std.mem.volatile_zero(mut last)
+    let none = std.bytes.Bytes.new()
+    n.open(last, msg[44..60], mut none)?
+    let k = derive(n.chain, "")
+    let keys = Keys { send: k.a, recv: k.b }
+    k.wipe()
+    keys
+}
+
+/// TAI64N. The low bits are cleared, as other implementations do, so that the clock says less about this machine.
+priv fn tai64n(unix_ns: u64) -> [u8; 12] {
+    let out: [u8; 12] = [0; 12]
+    std.bytes.store_u64_be_slice(mut out, 0, 0x4000_0000_0000_000a + unix_ns / 1_000_000_000)
+    std.bytes.store_u32_be_slice(mut out, 8, (unix_ns % 1_000_000_000).to_u32() & 0xff00_0000)
+    out
+}
+
+/// Whether timestamp `a` is later than `b`. Both are public, so the comparison may stop early.
+priv fn later(a: [u8; 12], b: [u8; 12]) -> bool {
+    for i in 0..12 { if a[i] != b[i] { break a[i] > b[i] } } else { false }
+}
