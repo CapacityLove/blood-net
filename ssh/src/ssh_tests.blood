@@ -29,6 +29,7 @@ fn Pair.run(mut p: Pair, step: u64 = 1_000_000) {
         while p.client.poll() is .Some(e) {
             quiet = 0
             if e is .HostKey { .. } { p.client.trust(true) }
+            if e is .Data { channel, bytes } { p.client.consumed(channel, bytes.len()) }
             p.client_events.push(e)
         }
         while p.server.poll() is .Some(e) {
@@ -37,6 +38,7 @@ fn Pair.run(mut p: Pair, step: u64 = 1_000_000) {
                 .AuthKey { key, .. } => p.server.allow(key is .P256 { .. })
                 .AuthPassword { password, .. } => p.server.allow(password == "open")
                 .Asked { channel, ask } => p.server.answer(channel, ask is .Exec { .. })
+                .Data { channel, bytes } => p.server.consumed(channel, bytes.len())
                 _ => ()
             }
             p.server_events.push(e)
@@ -108,23 +110,26 @@ test "keys change under load without losing a byte" {
     }
 }
 
-test "a peer that does not read is not sent more than its window" {
+test "a program that does not use the data gets no more than the window" {
     let p = pair(KEX_CURVE, GCM128)
     p.run()
     let id = p.client.open()
     p.run()
     let sent: u64 = 0
+    let taken: u64 = 0
     for _ in 0..300 {
         sent += p.client.send(id, [0u8; 32_768])
         let up = std.slice.to_vec(p.client.output())
         p.client.sent(up.len())
-        // The events stay unread, so no new window goes back.
         p.server.receive(up)
+        // Taking the event is not using it, so no new window goes back.
+        while p.server.poll() is .Some(e) { if e is .Data { bytes, .. } { taken += bytes.len() } }
         let down = std.slice.to_vec(p.server.output())
         p.server.sent(down.len())
         p.client.receive(down)
     }
-    assert sent == WINDOW.to_u64()
+    assert sent == WINDOW.to_u64() && taken == sent
+    p.server.consumed(id, taken)
     p.run()
     assert p.client.send(id, [0u8; 100]) == 100
     assert !failed(p.server_events)
@@ -341,4 +346,183 @@ test "sftp requests reach the server whole and damaged ones are answered" {
     assert c.poll()? is .Some(v) && v.0 == 10 && v.1 is .Status { status: .Unsupported, .. }
     s.receive([255, 0, 0, 0])
     assert (try s.poll()) is .Err(_)
+}
+
+test "a long answer to a login attempt ends the connection, not the program" {
+    let p = pair(KEX_CURVE, CHACHA)
+    p.client.keys = []
+    // Both sides are past the key exchange, and the server refuses with all the text that a packet can hold.
+    for _ in 0..6 {
+        let up = std.slice.to_vec(p.client.output())
+        p.client.sent(up.len())
+        p.server.receive(up)
+        let down = std.slice.to_vec(p.server.output())
+        p.server.sent(down.len())
+        p.client.receive(down)
+        while p.client.poll() is .Some(e) { if e is .HostKey { .. } { p.client.trust(true) } }
+    }
+    assert p.client.trying is .Password
+    let m = message(MSG_AUTH_FAILURE)
+    put_bytes(mut m, [if i % 2 == 0 { 'a' } else { ',' } for i in 0..261_000u64])
+    put_flag(mut m, false)
+    p.server.write.seal(m.view_of(), mut p.server.out)
+    p.client.receive(p.server.output())
+    p.client.sent(0)
+    assert p.client.output().len < 200
+    let why = ""
+    while p.client.poll() is .Some(e) { if e is .Ended { why: w, .. } { why = w } }
+    assert why.starts_with("login refused") && why.len() < 300
+}
+
+test "many small sftp packets at once are read in linear time" {
+    let s = SftpServer.new()
+    s.receive([0, 0, 0, 5, FX_INIT, 0, 0, 0, 3])
+    let one = [0u8, 0, 0, 5, 99, 0, 0, 0, 1]
+    let many = std.bytes.Bytes.new()
+    for _ in 0..1_000_000u64 { many.push_bytes(one) }
+    s.receive(many.view_of())
+    // Moving 9 MB a million times would take many minutes.
+    assert s.poll()? is .None
+    assert s.waiting() == 0
+    assert s.output().len > 1_000_000
+}
+
+test "a program that takes no events makes the input wait, and then ends the connection" {
+    let p = pair(KEX_CURVE, GCM128)
+    p.run()
+    let id = p.client.open()
+    p.run()
+    // An empty DATA costs no window.
+    let m = message(MSG_DATA)
+    m.push_u32_be(id)
+    put_bytes(mut m, "")
+    for _ in 0..1_000 { p.client.write.seal(m.view_of(), mut p.client.out) }
+    p.server.receive(p.client.output())
+    p.client.sent(p.client.output().len)
+    assert p.server.events.len() == MAX_EVENTS
+    // What waited is not lost when the socket ends.
+    let q = 0u64
+    p.server.lost()
+    while p.server.poll() is .Some(e) { if e is .Data { .. } { q += 1 } }
+    assert q == 1_000 && p.server.ended
+
+    let p = pair(KEX_CURVE, GCM128)
+    p.run()
+    let id = p.client.open()
+    p.run()
+    assert id == 0
+    let rounds: u64 = 0
+    while !p.server.ended && rounds < 1_000 {
+        for _ in 0..1_000 { p.client.write.seal(m.view_of(), mut p.client.out) }
+        p.server.receive(p.client.output())
+        p.client.sent(p.client.output().len)
+        rounds += 1
+    }
+    assert p.server.ended && rounds > 100
+}
+
+test "a guessed message is dropped when the sides prefer different methods" {
+    for good in [false, true] {
+        let first = if good { KEX_CURVE } else { KEX_CURVE_OLD }
+        let p = pair(first, CHACHA)
+        p.client.kexes.push((if good { KEX_CURVE_OLD } else { KEX_CURVE }).clone())
+        p.server.kexes = [KEX_CURVE.clone(), KEX_CURVE_OLD.clone()]
+        // The first packets once more, now with a guess after them.
+        p.client.out.clear()
+        p.client.out.push_str("$SOFTWARE\r\n")
+        p.client.write.seq = 0
+        let flag = p.client.my_offer.len() - 5
+        p.client.my_offer[flag] = 1
+        p.client.write.seal(p.client.my_offer, mut p.client.out)
+        let guess = message(MSG_KEX_HELLO)
+        put_bytes(mut guess, std.crypto.x25519_public([77; 32]))
+        p.client.write.seal(guess.view_of(), mut p.client.out)
+        // The server agrees on the client's first method in both cases, but only once it is its own first one too.
+        p.server.receive(p.client.output())
+        p.client.sent(p.client.output().len)
+        assert p.server.kex == first
+        assert p.server.secret is .Some(_) == !good
+        if !good {
+            p.run()
+            assert p.client.is_ready()
+        }
+    }
+}
+
+test "known_kinds and ClientConfig leave out what cannot be verified" {
+    let line = PrivateKey.P384 { scalar: [5; 48] }.public().line()
+    let file = "host ecdsa-sha2-nistp521 AAAA\nhost sk-ssh-ed25519@openssh.com AAAA\nhost $line\n"
+    assert known_kinds(file, "host", 22) == ["ecdsa-sha2-nistp384"]
+    let c = Conn.client(ClientConfig { user: "ann", host_kinds: ["ecdsa-sha2-nistp521"] }, [1; 32])
+    assert c.host_kinds.contains("ssh-ed25519") && !c.host_kinds.contains("ecdsa-sha2-nistp521")
+}
+
+test "every byte of the peer's version line counts" {
+    for line in ["SSH-2.0-x y  ", "SSH-2.0-x \t"] {
+        let p = pair(KEX_CURVE, CHACHA)
+        p.server.receive("$line\r\n")
+        assert std.bytes.eq(p.server.peer_version, line)
+    }
+    let p = pair(KEX_CURVE, CHACHA)
+    p.server.receive([83, 83, 72, 45, 50, 46, 48, 45, 0xff, 10])
+    assert p.server.peer_version.len() == 9 && p.server.peer_version[8] == 0xff
+}
+
+test "extended data of an unknown type is dropped and its window comes back" {
+    let p = pair(KEX_CURVE, GCM128)
+    p.run()
+    let id = p.client.open()
+    p.run()
+    let m = message(MSG_MORE_DATA)
+    m.push_u32_be(id)
+    m.push_u32_be(2)
+    put_bytes(mut m, [7u8; 32_768])
+    // Twice the window.
+    for _ in 0..256 {
+        p.client.write.seal(m.view_of(), mut p.client.out)
+        p.run()
+    }
+    assert !p.server.ended && p.client.is_ready()
+    for e in p.server_events { if e is .Data { .. } || e is .Stderr { .. } { assert false } }
+}
+
+test "an unknown message is answered, not punished" {
+    for kind in [8u8, 40u8, 70u8, 192u8, 255u8] {
+        let p = pair(KEX_CURVE, CHACHA)
+        p.run()
+        let number = p.client.write.seq
+        p.client.write.seal([kind, 1, 2], mut p.client.out)
+        p.server.receive(p.client.output())
+        p.client.sent(p.client.output().len)
+        let plain = std.bytes.Bytes.new()
+        assert p.client.read.open(p.server.output(), mut plain)? is .Some(_)
+        assert plain.byte(0) == MSG_UNIMPLEMENTED && std.bytes.load_u32_be(plain.view_of(), 1) == number
+        assert !p.server.ended
+    }
+}
+
+test "closing in the middle of a key exchange still sends the exit status" {
+    let p = pair(KEX_CURVE, CHACHA)
+    p.run()
+    let id = p.client.open()
+    p.run()
+    p.server.rekey()
+    p.server.exit(id, 9)
+    p.server.close()
+    p.run()
+    let code: u32 = 0
+    for e in p.client_events { if e is .Exit { code: c, .. } { code = c } }
+    assert code == 9 && p.server.ended && p.client.ended
+}
+
+test "channel numbers end before they repeat" {
+    let p = pair(KEX_CURVE, CHACHA)
+    p.run()
+    p.server.next_id = std.u32.MAX
+    let id = p.client.open()
+    p.run()
+    assert p.client_events[p.client_events.len() - 1] is .Refused { channel } && channel == id
+    p.client.next_id = std.u32.MAX
+    let _ = p.client.open()
+    assert p.client.poll() is .Some(e) && e is .Refused { .. }
 }

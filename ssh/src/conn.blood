@@ -45,6 +45,9 @@ priv const WINDOW: u32 = 4_194_304
 priv const CHUNK: u32 = 32_768
 /// `send` takes no more while this much output waits.
 priv const FULL: u64 = 1_048_576
+/// Reading stops while so many events wait to be taken, and the connection ends when so much input waits.
+priv const MAX_EVENTS: u64 = 256
+priv const MAX_WAITING: u64 = 4_194_304
 priv const MAX_CHANNELS: u64 = 64
 /// Requests to log in, not counting questions whether a key would do.
 priv const MAX_AUTH_TRIES: u32 = 20
@@ -108,8 +111,9 @@ pub enum Event {
     Asked { channel: u32, ask: Ask }
     /// Client: the answers to `exec` and the like, in their order.
     Answered { channel: u32, ok: bool }
+    /// Call `consumed` when the bytes were used.
     Data { channel: u32, bytes: Vec<u8> }
-    /// Data for stderr.
+    /// Data for stderr, to be `consumed` as well.
     Stderr { channel: u32, bytes: Vec<u8> }
     /// The peer will send nothing more on this channel.
     Eof { channel: u32 }
@@ -149,7 +153,9 @@ priv struct Channel {
 priv struct AuthAsk { priv proved: bool, priv algorithm: str, priv blob: Vec<u8>, priv user: str }
 
 /// Why the connection must end: a reason code of RFC 4253 §11.1 and a text.
-priv struct Broken { priv code: u32, priv why: str }
+///
+/// `why` goes to the peer, so it never holds the peer's own words; those go to `note`, which only the program sees.
+priv struct Broken { priv code: u32, priv why: str, priv note: str = "" }
 
 pub struct Conn {
     priv client: bool
@@ -170,9 +176,16 @@ pub struct Conn {
     priv read: Half
     priv write: Half
     priv ended: bool = false
+    /// Too many events wait: the input is not read further.
+    priv paused: bool = false
+    /// The transport ended while paused.
+    priv gone: bool = false
+    /// `close` waits for the end of a key exchange.
+    priv closing: bool = false
     priv waits: Waits = .No
 
-    priv peer_version: str = ""
+    /// The line as it came, without its CR LF: the exchange hash covers every byte of it.
+    priv peer_version: Vec<u8> = []
     priv greeting: u64 = 0
     priv packets_in: u64 = 0
     /// This side's KEXINIT is out and its NEWKEYS is not.
@@ -226,8 +239,8 @@ pub fn Conn.client(move config: ClientConfig, seed: [u8; 32]) -> Conn {
     c.user = user
     c.keys = keys
     c.password = password
-    let any: Vec<str> = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ssh-rsa"]
-    let kinds = if host_kinds.is_empty() { any } else { host_kinds }
+    let usable = [k.clone() for k in host_kinds if verifiable().contains(k)]
+    let kinds = if usable.is_empty() { verifiable() } else { usable }
     for kind in kinds {
         if kind == "ssh-rsa" {
             c.host_kinds.push("rsa-sha2-512")
@@ -259,20 +272,20 @@ pub fn Conn.is_ready(c: Conn) -> bool { c.authed && !c.ended }
 /// The key exchange method and the cipher in use, for logs.
 pub fn Conn.algorithms(c: Conn) -> (str, str) { (c.kex.clone(), c.cipher_out.clone()) }
 
-/// The next event. Taking a `Data` event is what lets the peer send more: a program that is slow to use the data should be slow
-/// to call this.
+/// The next event. Take them all after every `receive`: while many wait, no more input is read, and at last the connection ends.
 pub fn Conn.poll(mut c: Conn) -> Option<Event> {
-    let .Some(e) = c.events.pop_front() else { return .None }
-    match e {
-        .Data { channel, bytes } | .Stderr { channel, bytes } => c.give_back(channel, bytes.len().to_u32())
-        _ => ()
-    }
-    .Some(e)
+    if c.paused && c.events.len() < MAX_EVENTS / 2 { c.pump() }
+    if c.gone && !c.paused && !c.ended { c.finish("the peer closed the connection", true) }
+    c.events.pop_front()
 }
 
-priv fn Conn.give_back(mut c: Conn, id: u32, n: u32) {
-    let .Some(i) = c.find(id) else { return }
-    c.channels[i].owed += n
+/// Tells that `n` bytes from `Data` or `Stderr` were used, which lets the peer send as many more. Without this a channel stops
+/// after 4 MiB; a program that passes the data on should call it when the data has really gone.
+pub fn Conn.consumed(mut c: Conn, channel: u32, n: u64) {
+    let .Some(i) = c.find(channel) else { return }
+    // Never more than was received.
+    let used = WINDOW - c.channels[i].room_in - c.channels[i].owed
+    c.channels[i].owed += std.num.min(n, used.to_u64()).to_u32()
     if c.channels[i].owed < WINDOW / 2 || c.channels[i].close_out || c.ended { return }
     let m = message(MSG_WINDOW)
     m.push_u32_be(c.channels[i].peer)
@@ -290,11 +303,18 @@ pub fn Conn.receive(mut c: Conn, bytes: [u8]) {
 }
 
 /// The transport ended without an SSH disconnect.
-pub fn Conn.lost(mut c: Conn) { if !c.ended { c.finish("the peer closed the connection", true) } }
+pub fn Conn.lost(mut c: Conn) {
+    if c.paused { c.gone = true } else if !c.ended { c.finish("the peer closed the connection", true) }
+}
 
-/// Ends the connection in an orderly way.
+/// Ends the connection in an orderly way. In the middle of a key exchange it first finishes that, to send what waits for it: go on
+/// until `Ended`.
 pub fn Conn.close(mut c: Conn) {
     if c.ended { return }
+    if c.kexing && !c.held.is_empty() {
+        c.closing = true
+        return
+    }
     c.goodbye(11, "")
     c.finish("closed", false)
 }
@@ -325,6 +345,9 @@ priv fn Conn.finish(mut c: Conn, why: str, failed: bool) {
     c.events.push_back(Event.Ended { why: why.clone(), failed })
 }
 
+/// The beginning of a text from the peer.
+priv fn clip(text: [u8]) -> str { std.text.from_utf8_lossy(text[0..std.num.min(text.len, 200)]) }
+
 priv fn message(kind: u8) -> std.bytes.Bytes {
     let m = std.bytes.Bytes.new()
     m.push_byte(kind)
@@ -346,9 +369,14 @@ priv fn Conn.keys_are_old(c: Conn) -> bool { !c.kexing && !c.peer_kexing && (c.w
 
 priv fn Conn.pump(mut c: Conn) {
     let at: u64 = 0
+    c.paused = false
     try {
         while !c.ended && c.waits is .No {
-            if c.peer_version == "" {
+            if c.events.len() >= MAX_EVENTS {
+                c.paused = true
+                break
+            }
+            if c.peer_version.is_empty() {
                 let end = std.bytes.find_byte(c.input.view_of(), at, c.input.len(), '\n')
                 // Without this a damaged version would leave both sides waiting for the other's.
                 if std.bytes.find_byte(c.input.view_of(), at, end, 0) != end { fail Broken { code: 2, why: "no SSH version" } }
@@ -356,10 +384,11 @@ priv fn Conn.pump(mut c: Conn) {
                     if c.greeting + end - at > MAX_GREETING { fail Broken { code: 2, why: "no SSH version" } }
                     break
                 }
-                let line = std.text.from_utf8_lossy(c.input.view_of()[at..end])
+                let cut = if end > at && c.input.byte(end - 1) == '\r' { end - 1 } else { end }
+                let line = std.slice.to_vec(c.input.view_of()[at..cut])
                 c.greeting += end + 1 - at
                 at = end + 1
-                c.version(line.trim())?
+                c.version(line)?
                 continue
             }
             let took = c.read.open(c.input.view_of()[at..c.input.len()], mut c.plain) catch {
@@ -374,10 +403,11 @@ priv fn Conn.pump(mut c: Conn) {
             c.plain = msg
             if !c.ended && c.waits is .No && c.keys_are_old() { c.start_kex() }
         }
+        if !c.ended && c.input.len() - at > MAX_WAITING { fail Broken { code: 2, why: "too much input waits for answers" } }
     } catch {
-        Broken { code, why } => {
+        Broken { code, why, note } => {
             c.goodbye(code, why)
-            c.finish(why, true)
+            c.finish("$why$note", true)
         }
         BadMessage { .. } => {
             c.goodbye(2, "a damaged message")
@@ -387,20 +417,29 @@ priv fn Conn.pump(mut c: Conn) {
     c.input.consume(at)
 }
 
-priv fn Conn.version(mut c: Conn, line: str) fails { Broken } {
-    if line.starts_with("SSH-2.0-") || line.starts_with("SSH-1.99-") {
-        c.peer_version = line.clone()
+priv fn Conn.version(mut c: Conn, line: [u8]) fails { Broken } {
+    if starts(line, "SSH-2.0-") || starts(line, "SSH-1.99-") {
+        c.peer_version = std.slice.to_vec(line)
         return
     }
     // Only a server may talk before its version.
-    if !c.client || line.starts_with("SSH-") || c.greeting > MAX_GREETING { fail Broken { code: 8, why: "not SSH 2.0" } }
+    if !c.client || starts(line, "SSH-") || c.greeting > MAX_GREETING { fail Broken { code: 8, why: "not SSH 2.0" } }
 }
+
+priv fn starts(line: [u8], with: [u8]) -> bool { line.len >= with.len && std.bytes.eq(line[0..with.len], with) }
 
 priv fn Conn.on_message(mut c: Conn, msg: [u8]) fails { Broken, BadMessage } {
     let kind = msg[0]
     let first = c.read.guarding is .Nothing
     if c.peer_kexing && first && c.strict && !(kind == MSG_DISCONNECT || kind == MSG_NEWKEYS || kind == MSG_KEX_HELLO || kind == MSG_KEX_REPLY) {
         fail Broken { code: 3, why: "a message in the middle of the first key exchange" }
+    }
+    if !is_known(kind) {
+        // One of the few messages allowed in the middle of a key exchange, so it does not wait.
+        let m = message(MSG_UNIMPLEMENTED)
+        m.push_u32_be(c.read.seq.wrapping_sub(1))
+        c.write.seal(m.view_of(), mut c.out)
+        return
     }
     match kind {
         MSG_DISCONNECT => {
@@ -414,7 +453,8 @@ priv fn Conn.on_message(mut c: Conn, msg: [u8]) fails { Broken, BadMessage } {
         MSG_KEX_HELLO | MSG_KEX_REPLY => {
             if !c.peer_kexing || c.kex == "" { fail Broken { code: 3, why: "an unexpected key exchange message" } }
             if c.skip_guess {
-                c.skip_guess = false
+                // The guess is good only when both sides like the same algorithms best, whatever they agree on (RFC 4253 §7).
+    c.skip_guess = false
                 return
             }
             if (kind == MSG_KEX_REPLY) != c.client { fail Broken { code: 3, why: "an unexpected key exchange message" } }
@@ -428,6 +468,12 @@ priv fn Conn.on_message(mut c: Conn, msg: [u8]) fails { Broken, BadMessage } {
             c.on_channel_message(kind, msg)?
         }
     }
+}
+
+priv fn is_known(kind: u8) -> bool {
+    kind >= MSG_DISCONNECT && kind <= MSG_EXT_INFO || kind == MSG_KEXINIT || kind == MSG_NEWKEYS || kind == MSG_KEX_HELLO || kind == MSG_KEX_REPLY
+        || kind >= MSG_AUTH_REQUEST && kind <= MSG_AUTH_BANNER || kind == MSG_AUTH_KEY_OK || kind >= MSG_GLOBAL_REQUEST && kind <= MSG_REQUEST_FAILURE
+        || kind >= MSG_OPEN && kind <= MSG_FAILED
 }
 
 // Key exchange.
@@ -468,7 +514,8 @@ priv fn Conn.on_offer(mut c: Conn, msg: [u8]) fails { Broken, BadMessage } {
     let .Some(h) = host else { fail Broken { code: 3, why: "no common host key algorithm" } }
     let .Some(u) = up else { fail Broken { code: 3, why: "no common cipher" } }
     let .Some(d) = down else { fail Broken { code: 3, why: "no common cipher" } }
-    c.skip_guess = theirs.follows && (theirs.kex[0] != k || theirs.host[0] != h)
+    // The guess is good only when both sides like the same algorithms best, whatever they agree on (RFC 4253 §7).
+    c.skip_guess = theirs.follows && (theirs.kex[0] != c.kexes[0] || theirs.host[0] != mine[0])
     c.kex = k
     c.host_alg = h
     c.cipher_out = if c.client { u.clone() } else { d.clone() }
@@ -485,8 +532,8 @@ priv fn Conn.on_offer(mut c: Conn, msg: [u8]) fails { Broken, BadMessage } {
 /// The exchange hash (RFC 4253 §8).
 priv fn Conn.exchange_hash(c: Conn, host_blob: [u8], hello: [u8], reply: [u8], shared: [u8]) -> [u8; 32] {
     let b = std.bytes.Bytes.new()
-    put_bytes(mut b, if c.client { SOFTWARE } else { c.peer_version })
-    put_bytes(mut b, if c.client { c.peer_version } else { SOFTWARE })
+    if c.client { put_bytes(mut b, SOFTWARE) } else { put_bytes(mut b, c.peer_version) }
+    if c.client { put_bytes(mut b, c.peer_version) } else { put_bytes(mut b, SOFTWARE) }
     put_bytes(mut b, if c.client { c.my_offer } else { c.peer_offer })
     put_bytes(mut b, if c.client { c.peer_offer } else { c.my_offer })
     put_bytes(mut b, host_blob)
@@ -583,6 +630,7 @@ priv fn Conn.send_new_keys(mut c: Conn) {
         c.write.seal(m.view_of(), mut c.out)
     }
     for m in std.mem.replace<Vec<Vec<u8>>>(mut c.held, []) { c.write.seal(m, mut c.out) }
+    if c.closing { c.close() }
 }
 
 priv fn Conn.on_new_keys(mut c: Conn, msg: [u8]) fails { Broken } {
@@ -650,7 +698,7 @@ priv fn Conn.try_next(mut c: Conn, methods: Vec<str>) fails { Broken } {
         return
     }
     c.trying = .Over
-    fail Broken { code: 14, why: "login refused; the server accepts: ${std.text.join(methods, ", ")}" }
+    fail Broken { code: 14, why: "login refused", note: "; the server accepts: ${clip(std.text.join(methods, ", "))}" }
 }
 
 priv fn auth_request(user: str, method: str) -> std.bytes.Bytes {
@@ -746,6 +794,11 @@ priv fn Conn.new_channel(mut c: Conn) -> u64 {
 
 /// Client: asks for a session channel. Wait for `Opened` before using it.
 pub fn Conn.open(mut c: Conn) -> u32 {
+    // The numbers are never used twice.
+    if c.next_id == std.u32.MAX {
+        c.events.push_back(Event.Refused { channel: c.next_id })
+        return c.next_id
+    }
     let i = c.new_channel()
     let m = message(MSG_OPEN)
     put_bytes(mut m, "session")
@@ -800,6 +853,7 @@ pub fn Conn.request(mut c: Conn, channel: u32, ask: Ask) -> bool {
             put_bytes(mut m, name)
         }
     }
+    if m.len() >= MAX_PACKET { return false }
     c.emit(m.view_of())
     true
 }
@@ -888,12 +942,8 @@ priv fn Conn.on_channel_message(mut c: Conn, kind: u8, msg: [u8]) fails { Broken
         return
     }
     if kind == MSG_OPEN { c.on_open(msg)?; return }
-    if kind < MSG_OPEN_DONE || kind > MSG_FAILED {
-        let m = message(MSG_UNIMPLEMENTED)
-        m.push_u32_be(c.read.seq.wrapping_sub(1))
-        c.emit(m.view_of())
-        return
-    }
+    // Answers to global requests, which are never sent here.
+    if kind < MSG_OPEN { return }
     let id = r.u32(msg)?
     let .Some(i) = c.find(id) else { fail Broken { code: 2, why: "a message for a channel that does not exist" } }
     if c.channels[i].open == (kind == MSG_OPEN_DONE || kind == MSG_OPEN_FAILED) { fail Broken { code: 2, why: "an unexpected channel message" } }
@@ -915,11 +965,17 @@ priv fn Conn.on_channel_message(mut c: Conn, kind: u8, msg: [u8]) fails { Broken
             c.channels[i].room_out += more
         }
         MSG_DATA | MSG_MORE_DATA => {
-            let stderr = kind == MSG_MORE_DATA && r.u32(msg)? == 1
+            let stderr = kind == MSG_MORE_DATA
+            let known = !stderr || r.u32(msg)? == 1
             let bytes = r.bytes(msg)?
             if bytes.len() > c.channels[i].room_in.to_u64() { fail Broken { code: 2, why: "more data than the window allows" } }
             c.channels[i].room_in -= bytes.len().to_u32()
             if c.channels[i].close_out { return }
+            if !known {
+                // Neither stdout nor stderr: nobody will use it.
+                c.consumed(id, bytes.len())
+                return
+            }
             c.events.push_back(if stderr { Event.Stderr { channel: id, bytes } } else { Event.Data { channel: id, bytes } })
         }
         MSG_EOF => c.events.push_back(Event.Eof { channel: id })
@@ -939,7 +995,7 @@ priv fn Conn.on_open(mut c: Conn, msg: [u8]) fails { BadMessage } {
     let peer = r.u32(msg)?
     let room = r.u32(msg)?
     let chunk = r.u32(msg)?
-    if c.client || kind != "session" || c.channels.len() >= MAX_CHANNELS {
+    if c.client || kind != "session" || c.channels.len() >= MAX_CHANNELS || c.next_id == std.u32.MAX {
         let m = message(MSG_OPEN_FAILED)
         m.push_u32_be(peer)
         m.push_u32_be(if kind == "session" { 1 } else { 3 })

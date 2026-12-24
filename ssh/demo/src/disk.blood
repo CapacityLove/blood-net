@@ -1,7 +1,7 @@
 /// SFTP requests against the real file system.
 namespace sshdemo
 
-struct Open { id: u64, fd: std.os.Fd }
+struct Open { id: u64, fd: std.os.Fd, append: bool }
 
 struct Dir { id: u64, names: Vec<ssh.SftpName>, at: u64 }
 
@@ -12,11 +12,13 @@ struct Disk {
     dirs: Vec<Dir>,
     next: u64,
     ended: bool,
+    /// Bytes received and not yet reported as used.
+    held: u64,
 }
 
 const MAX_OPEN: u64 = 256
 
-fn disk(channel: u32) -> Disk { Disk { channel, sftp: ssh.SftpServer.new(), files: Vec.new_linear<Open>(), dirs: [], next: 1, ended: false } }
+fn disk(channel: u32) -> Disk { Disk { channel, sftp: ssh.SftpServer.new(), files: Vec.new_linear<Open>(), dirs: [], next: 1, ended: false, held: 0 } }
 
 fn Disk.shut(move d: Disk) needs { std.sys.Fs } {
     let Disk { files, .. } = move d
@@ -79,9 +81,9 @@ priv fn Disk.serve(mut d: Disk, id: u32, ask: ssh.SftpAsk) needs { std.sys.Fs } 
                 return
             }
             let there = std.sys.Fs.exists(path)?
-            // `append` is ignored: every write says where it goes.
             let mode: std.sys.OpenHow = if !how.write && !how.append {
-                .Read
+                // Opening a pipe must not wait for its writer.
+                .ReadNonBlock
             } else if how.create && how.exclusive {
                 .ReadWriteCreateNew
             } else if how.create && how.truncate {
@@ -93,6 +95,7 @@ priv fn Disk.serve(mut d: Disk, id: u32, ask: ssh.SftpAsk) needs { std.sys.Fs } 
             }
             let fd = std.sys.Fs.open(path, mode)?
             let failed: Option<std.sys.IoError> = try {
+                if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { fail std.sys.io(.Invalid, path) }
                 if how.truncate && !how.create { std.sys.Fs.truncate(fd, 0)? }
                 if !there { std.sys.set_file_mode(fd, (attrs.mode ?? 0o644) & 0o777)? }
                 .None
@@ -102,7 +105,7 @@ priv fn Disk.serve(mut d: Disk, id: u32, ask: ssh.SftpAsk) needs { std.sys.Fs } 
                 fail e
             }
             let n = d.new_handle(id)
-            d.files.push_linear(Open { id: n, fd })
+            d.files.push_linear(Open { id: n, fd, append: how.append })
         }
         .Close { handle } => {
             if d.file(handle) is .Some(i) {
@@ -125,7 +128,9 @@ priv fn Disk.serve(mut d: Disk, id: u32, ask: ssh.SftpAsk) needs { std.sys.Fs } 
         }
         .Write { handle, at, bytes } => {
             let .Some(i) = d.file(handle) else { d.sftp.status(id, .Failure); return }
-            write_at(d.files[i].fd, at, bytes)?
+            // Appending means the end, whatever the request says.
+            let real = if d.files[i].append { std.sys.Fs.size(d.files[i].fd)? } else { at }
+            write_at(d.files[i].fd, real, bytes)?
             d.sftp.status(id, .Ok)
         }
         .Stat { path, follow } => {
@@ -138,8 +143,10 @@ priv fn Disk.serve(mut d: Disk, id: u32, ask: ssh.SftpAsk) needs { std.sys.Fs } 
             d.sftp.attrs(id, attrs_of(std.sys.Fs.stat_fd(d.files[i].fd)?))
         }
         .SetStat { path, attrs } => {
-            let fd = std.sys.Fs.open(path, if attrs.size is .Some(_) { .ReadWrite } else { .Read })?
+            let fd = std.sys.Fs.open(path, if attrs.size is .Some(_) { .ReadWrite } else { .ReadNonBlock })?
             let failed: Option<std.sys.IoError> = try {
+                let kind = std.sys.Fs.stat_fd(fd)?.kind
+                if !(kind is .File || kind is .Dir) { fail std.sys.io(.Invalid, path) }
                 apply(fd, attrs)?
                 .None
             } catch { e => .Some(e) }

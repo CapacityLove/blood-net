@@ -53,6 +53,7 @@ check "ssh-keygen reads our key" test "$(ssh-keygen -y -f ours | cut -d' ' -f1,2
 PORT=$(free_port)
 cat >sshd_config <<END
 ListenAddress 127.0.0.1
+ListenAddress ::1
 Port $PORT
 $(for k in ed25519 ecdsa-256 ecdsa-384 rsa-3072; do echo "HostKey $T/host-$k"; done)
 AuthorizedKeysFile $T/authorized
@@ -113,13 +114,28 @@ gives "client: hashed known_hosts" 0 hi mine exec 'echo hi' --key user-ed25519 -
 gives "client: accept-new" 0 hi mine exec 'echo hi' --key user-ed25519 --known-hosts known-new --accept-new
 gives "client: known afterwards" 0 hi mine exec 'echo hi' --key user-ed25519 --known-hosts known-new
 check "client: ssh-keygen finds our line" ssh-keygen -F "[127.0.0.1]:$PORT" -f known-new
+gives "client: IPv6" 0 hi timeout 60 "$DEMO" exec "[::1]:$PORT" "$ME" 'echo hi' --key user-ed25519 --known-hosts known-new --accept-new
+check "client: ssh-keygen finds the IPv6 line" ssh-keygen -F "[::1]:$PORT" -f known-new
+mkdir known-dir
+says "client: known_hosts that cannot be read" "directory" mine exec 'echo hi' --key user-ed25519 --known-hosts known-dir --accept-new
+{ printf '# caf\xe9\n'; cat known-other; } >known-latin; cp known-latin known-before
+says "client: another host key after a line that is not UTF-8" "Changed" mine exec 'echo hi' --key user-ed25519 --known-hosts known-latin --accept-new
+check "client: and the file is as it was" cmp known-latin known-before
+printf 'other %s' "$(cut -d' ' -f1,2 stranger.pub)" >known-cut
+gives "client: a file without the last newline" 0 hi mine exec 'echo hi' --key user-ed25519 --known-hosts known-cut --accept-new
+gives "client: both lines are good afterwards" 0 2 bash -c "ssh-keygen -F other -f known-cut >/dev/null && ssh-keygen -F '[127.0.0.1]:$PORT' -f known-cut >/dev/null && wc -l <known-cut"
 
 # Our client's password against x/crypto/ssh, which also changes the keys every megabyte.
-"$ORACLE" host-ecdsa-256 >oracle.log 2>&1 &
+"$ORACLE" serve host-ecdsa-256 >oracle.log 2>&1 &
 PIDS+=($!)
 GO=127.0.0.1:$(started oracle.log)
 gives "go: password, stdin, new keys" 7 "$SUM" bash -c "SSHDEMO_PASSWORD=open timeout 60 '$DEMO' exec $GO ann x --accept-new --stdin big | (sha256sum; exit \${PIPESTATUS[0]}); exit \${PIPESTATUS[0]}"
-check "go: banner" grep -q "welcome to the oracle" log
+check "go: banner, without control characters" grep -Fq 'welcome?[31m to the oracle' log
+lies() { SSHDEMO_PASSWORD=open timeout 60 "$DEMO" get "$GO" ann "$1" lied --accept-new; }
+check "go: sftp get" lies honest
+check "go: sftp get, whole" test "$(stat -c %s lied)" = 100000
+says "go: sftp get, an empty answer" "0 bytes instead of" lies empty
+says "go: sftp get, a long answer" "32773 bytes instead of" lies long
 says "go: a wrong password" "login refused" env SSHDEMO_PASSWORD=shut "$DEMO" exec "$GO" ann x --accept-new
 
 # ssh, sftp and scp against our server.
@@ -188,6 +204,11 @@ mkdir -p tree/a/b; for i in $(seq 250); do echo "$i" >"tree/a/b/файл $i"; do
 check "server: scp -r there" timeout 60 scp -q -r -F ssh_config -i user-ed25519 tree x:"$T/tree2"
 check "server: scp -r back" timeout 60 scp -q -r -F ssh_config -i user-ed25519 x:"$T/tree2" tree3
 check "server: scp -r, the same" diff -r tree tree3
+mkfifo pipe
+says "server: a pipe is refused at once" "Failure" timeout 5 "$DEMO" get "127.0.0.1:$P" "$ME" "$T/pipe" got-pipe --key user-ed25519 --known-hosts theirs
+mkdir strange; touch strange/$'a\e[31mb'
+gives "our client: names without control characters" 0 '0 a?[31mb' timeout 60 "$DEMO" ls "127.0.0.1:$P" "$ME" "$T/strange" --key user-ed25519 --known-hosts theirs
+check "server: one command per channel" timeout 60 "$ORACLE" twice "127.0.0.1:$P" "$ME" user-ed25519
 check "our client: every SFTP request on our server" timeout 60 "$DEMO" tour "127.0.0.1:$P" "$ME" "$T/tour" --key user-ed25519 --known-hosts theirs
 theirs -o ControlMaster=yes -o ControlPath="$T/mux" -o ControlPersist=20 x true
 many() { local p=() i; for i in $(seq 8); do theirs -o ControlPath="$T/mux" x "sleep 0.$i; cat $T/big | sha256sum; exit $i" >"mux-$i" 2>&1 & p+=($!); done
@@ -201,6 +222,18 @@ P2=$(started serve2.log)
 echo "[127.0.0.1]:$P2 $(cat ours.pub)" >>theirs
 gives "server: we change the keys" 0 "$SUM" bash -c "timeout 60 ssh -F ssh_config -i user-ed25519 -p $P2 x 'cat $T/big' | sha256sum"
 gives "server: we change the keys, stdin" 0 "$SUM" bash -c "timeout 60 ssh -F ssh_config -i user-ed25519 -p $P2 x sha256sum <big"
+
+# A server short of descriptors, with clients that say nothing.
+(ulimit -n 30; exec "$DEMO" serve 0 "$ME" --host-key ours --authorized authorized --login-seconds 2 >serve3.log 2>/dev/null) &
+SMALL=$!
+PIDS+=($SMALL)
+P3=$(started serve3.log)
+echo "[127.0.0.1]:$P3 $(cat ours.pub)" >>theirs
+check "server: sixty silent clients" timeout 60 python3 -I "$HERE/oracle/crowd.py" "$P3" $SMALL 60 15
+gives "server: and it still works" 0 hi theirs -p "$P3" x 'echo hi'
+theirs -p "$P3" x 'sleep 2; sha256sum' <big >slow 2>log
+check "server: a slow command gets everything" grep -q "${SUM%% *}" slow
+check "server: a slow command does not fill the memory" test "$(awk '/VmHWM/{print $2}' /proc/$SMALL/status)" -lt 40000
 
 # One damaged byte somewhere in the stream must end the connection: no hang, no wrong output.
 echo "no output may be wrong, however long it is" >text

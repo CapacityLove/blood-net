@@ -31,6 +31,9 @@ pub enum KeyError {
     Unsupported
 }
 
+/// The kinds of keys that can be verified, best first.
+priv fn verifiable() -> Vec<str> { ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ssh-rsa"] }
+
 priv const RSA_MIN_BITS: u64 = 2048
 
 /// The key type as it is written in key files and known_hosts.

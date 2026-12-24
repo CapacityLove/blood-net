@@ -159,19 +159,24 @@ priv fn get_attrs(mut r: Reader, src: [u8]) -> Attrs fails { BadMessage } {
 }
 
 /// Packets with a four-byte length in front: what both sides share.
-priv struct Frames { priv input: std.bytes.Bytes, priv out: std.bytes.Bytes }
+priv struct Frames { priv input: std.bytes.Bytes, priv at: u64 = 0, priv out: std.bytes.Bytes }
 
 priv fn frames() -> Frames { Frames { input: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() } }
 
-/// The next whole packet without its length.
-priv fn next_frame(mut input: std.bytes.Bytes) -> Option<Vec<u8>> fails { BadMessage } {
-    if input.len() < 4 { return .None }
-    let n = std.bytes.load_u32_be(input.view_of(), 0).to_u64()
-    if n == 0 || n > SFTP_MAX { fail BadMessage {} }
-    if input.len() < 4 + n { return .None }
-    let out = std.slice.to_vec(input.view_of()[4..4 + n])
-    input.consume(4 + n)
-    .Some(out)
+/// The next whole packet without its length. What was read is removed when no whole packet is left: removing every packet by
+/// itself would move all the rest every time.
+priv fn next_frame(mut io: Frames) -> Option<Vec<u8>> fails { BadMessage } {
+    let left = io.input.len() - io.at
+    let n: u64 = if left < 4 { 0 } else { std.bytes.load_u32_be(io.input.view_of(), io.at).to_u64() }
+    if left >= 4 && (n == 0 || n > SFTP_MAX) { fail BadMessage {} }
+    if left < 4 + n {
+        io.input.consume(io.at)
+        io.at = 0
+        return .None
+    }
+    let from = io.at + 4
+    io.at = from + n
+    .Some(std.slice.to_vec(io.input.view_of()[from..from + n]))
 }
 
 /// The client side.
@@ -296,7 +301,7 @@ pub fn SftpClient.sym_link(mut c: SftpClient, target: str, link: str) -> u32 {
 
 /// The next answer and the number of its request; the version comes with the number 0.
 pub fn SftpClient.poll(mut c: SftpClient) -> Option<(u32, SftpReply)> fails { BadMessage } {
-    let .Some(msg) = next_frame(mut c.io.input)? else { return .None }
+    let .Some(msg) = next_frame(mut c.io)? else { return .None }
     let r = reader(msg)
     let kind = r.byte(msg)?
     let id = r.u32(msg)?
@@ -340,10 +345,13 @@ pub fn SftpServer.sent(mut s: SftpServer, n: u64) { s.io.out.consume(n) }
 
 pub fn SftpServer.receive(mut s: SftpServer, bytes: [u8]) { s.io.input.push_bytes(bytes) }
 
+/// How many received bytes were not read yet, to know what may be reported with `Conn.consumed`.
+pub fn SftpServer.waiting(s: SftpServer) -> u64 { s.io.input.len() - s.io.at }
+
 /// The next request and its number. Every request needs exactly one answer. After `BadMessage` close the channel.
 pub fn SftpServer.poll(mut s: SftpServer) -> Option<(u32, SftpAsk)> fails { BadMessage } {
     loop {
-        let .Some(msg) = next_frame(mut s.io.input)? else { return .None }
+        let .Some(msg) = next_frame(mut s.io)? else { return .None }
         let r = reader(msg)
         let kind = r.byte(msg)?
         let id = r.u32(msg)?

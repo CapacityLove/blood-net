@@ -17,6 +17,7 @@ Options:
   --env NAME=VALUE     client: may be repeated
   --host-key FILE      server: may be repeated
   --authorized FILE    server: public keys that may log in
+  --login-seconds N    server: how long a client may take to log in, 60
   --kex NAME, --cipher NAME, --rekey BYTES, -v
 SSHDEMO_PASSWORD holds the password on both sides."
 
@@ -57,7 +58,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if args is .Some(a) && a.words.len() >= 2 {
         return try { run(a) catch { std.sys.IoError { path, kind, .. } => fail Trouble { why: "$path: $kind" }, std.os.Errno { code } => fail Trouble { why: "error $code" }, Trouble { why } => fail Trouble { why } } } catch {
             Trouble { why } => {
-                std.sys.Stdio.eprintln("sshdemo: $why")
+                std.sys.Stdio.eprintln("sshdemo: ${clean(why)}")
                 255
             }
         }
@@ -94,15 +95,21 @@ priv fn Files.command(mut f: Files, w: Vec<str>) needs { std.sys.Host } fails { 
         "get" if w.len() == 5 => f.get(w[3], w[4])?
         "put" if w.len() == 5 => f.put(w[3], w[4])?
         "tour" if w.len() == 4 => f.tour(w[3])?
-        "ls" if w.len() == 4 => for n in f.list(w[3])? { std.sys.Stdio.write_out("${n.attrs.size ?? 0} ${n.name}\n") ?? () }
+        "ls" if w.len() == 4 => for n in f.list(w[3])? { std.sys.Stdio.write_out("${n.attrs.size ?? 0} ${clean(n.name)}\n") ?? () }
         _ => fail Trouble { why: "unknown command ${w[0]}" }
     }
+}
+
+/// `10.0.0.1:22` and `[2001:db8::1]:22` without the port and the brackets, as known_hosts names them.
+priv fn host_of(address: str) -> str {
+    let parts = address.split(":")
+    address[0..address.len() - parts[parts.len() - 1].len() - 1].clone().replace("[", "").replace("]", "")
 }
 
 priv fn target(a: Args) -> Target fails { Trouble } {
     let addr = std.sys.SocketAddr.parse(a.words[1]) catch { std.Malformed { .. } => fail Trouble { why: "not an address: ${a.words[1]}" } }
     Target {
-        addr, host: a.words[1].split(":")[0].clone(), port: addr.port(), user: a.words[2].clone(), keys: a.every("--key"),
+        addr, host: host_of(a.words[1]), port: addr.port(), user: a.words[2].clone(), keys: a.every("--key"),
         known_hosts: a.last("--known-hosts"), accept_new: a.has("--accept-new"), options: a.ssh_options(), verbose: a.has("-v"),
     }
 }
@@ -122,7 +129,8 @@ priv fn rules(a: Args) -> Rules needs { std.sys.Host } fails { Trouble, std.sys.
         }
     }
     let password: Option<str> = try { .Some(std.os.env("SSHDEMO_PASSWORD")?) } catch { std.NotFound { .. } => .None }
-    Rules { user: a.words[2].clone(), authorized, password, host_keys, options: a.ssh_options() }
+    let login = std.num.parse_u64(a.last("--login-seconds")) ?? 60
+    Rules { user: a.words[2].clone(), authorized, password, host_keys, options: a.ssh_options(), login_ns: login * 1_000 * MS }
 }
 
 priv fn keygen(path: str) needs { std.sys.Fs, std.sys.Random } fails { Trouble, std.sys.IoError, std.os.Errno } {

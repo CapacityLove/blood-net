@@ -3,6 +3,19 @@ namespace sshdemo
 
 const MS: u64 = 1_000_000
 
+/// Text from the other side for people to read: control characters could move the cursor or change the colors of the terminal.
+fn clean(text: str) -> str {
+    let raw: [u8] = text
+    let out: Vec<u8> = []
+    for i in 0..raw.len {
+        // U+0080 to U+009F are control characters too, written as C2 80 to C2 9F.
+        let second = i > 0 && raw[i - 1] == 0xc2 && raw[i] < 0xa0
+        if second { out.truncate(out.len() - 1) }
+        out.push(if raw[i] < 32 || raw[i] == 127 || second { '?' } else { raw[i] })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
 struct Link {
     fd: std.os.Fd,
     token: u64,

@@ -34,14 +34,14 @@ pub fn known_host(file: str, host: str, port: u16, key: PublicKey) -> HostTrust 
     if known { .Known } else if changed { .Changed } else { .Unknown }
 }
 
-/// The kinds of keys the file has for a host, for `ClientConfig.host_kinds`: the server is then asked only for a key that can be
+/// The kinds of keys the file has for a host and that can be verified here, for `ClientConfig.host_kinds`: the server is then asked only for a key that can be
 /// compared.
 pub fn known_kinds(file: str, host: str, port: u16) -> Vec<str> {
     let name = host_name(host, port)
     let out: Vec<str> = []
     for line in file.lines() {
         let words = [w.clone() for w in line.trim().replace("\t", " ").split(" ") if w != ""]
-        if words.len() < 3 || words[0].starts_with("#") || words[0].starts_with("@") || !host_matches(words[0], name) { continue }
+        if words.len() < 3 || words[0].starts_with("#") || words[0].starts_with("@") || !host_matches(words[0], name) || !verifiable().contains(words[1]) { continue }
         out.push(words[1].clone())
     }
     out

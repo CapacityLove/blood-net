@@ -25,7 +25,10 @@ while true {
             .HostKey { key } => conn.trust(ssh.known_host(known_hosts, "example.com", 22, key) is .Known)
             .Ready => channel = conn.open()
             .Opened { .. } => { let _ = conn.request(channel, ssh.Ask.Exec { command: "uname -a" }) }
-            .Data { bytes, .. } => print(bytes)
+            .Data { bytes, .. } => {
+                print(bytes)
+                conn.consumed(channel, bytes.len()) // lets the server send more
+            }
             .Exit { code, .. } => status = code
             .Closed { .. } => conn.close()
             .Ended { .. } => return status
@@ -68,7 +71,10 @@ Limits you should know about:
 
 - A client's private keys are dropped after login, a server's host keys with the connection, but neither is overwritten in memory. Session keys are overwritten.
 - Authorized key options (`command=`, `from=`) are not applied. `KeyLine.has_options` tells you about them; the demo refuses such keys.
-- There are no timers. Closing a connection that does not log in within a minute is up to you.
+- Text from the peer (banners, reasons, file names) is given as it came. Remove control characters before you show it, as the demo does.
+- Call `consumed` when data was really used, and take all events after every `receive`: that is what keeps a fast peer from filling the
+  memory. A connection that is left with 4 MiB of unread input ends.
+- There are no timers. Closing a connection that does not log in within a minute is up to you; the demo server does it.
 
 ## How it is checked
 
@@ -80,6 +86,8 @@ free port of 127.0.0.1. It needs OpenSSH, Go and Python. Checked with OpenSSH 10
   started by either side, eight sessions on one connection.
 - Refusals: a wrong user key, a wrong password, an unknown or a changed host key, SHA-1 signatures.
 - Passwords of our client against a server on `golang.org/x/crypto/ssh`, and of `ssh` against our server.
+- A server that sends wrong amounts of SFTP data, unreadable known_hosts files, sixty silent clients on a server with thirty
+  descriptors, a command slower than its input.
 - One damaged byte at 50 places of the stream, in both pairs: no hang and no wrong output. In the unit tests, every bit of a packet and
   every byte of the server's handshake.
 - In the unit tests: random bytes, malformed messages of every kind inside a good connection, windows, a peer that does not read.
