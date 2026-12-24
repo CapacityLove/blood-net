@@ -1,0 +1,191 @@
+namespace h3web
+
+@derive(Copy)
+enum Work {
+    /// `sent` bytes of `size` have gone out.
+    Page { sent: u64, size: u64 }
+    Echo
+    /// A one-way stream of a session: nothing to answer.
+    Listen
+}
+
+@derive(Copy)
+struct Task { id: u64, work: Work, session: bool = false }
+
+struct Guest { number: u64, link: h3link.Link, tasks: Vec<Task>, log: str }
+
+struct Server { router: quic.Router, tls: vtls.TlsServer, guests: Vec<Guest>, pattern: Pattern, served: u64, requests: u64, log: str }
+
+/// An echo stops reading while this much waits to go out.
+const BACKLOG: u64 = 1048576
+
+fn server(args: Vec<str>) -> str needs { std.sys.Host } {
+    if args.len() < 4 { return "usage" }
+    let chain = std.sys.Fs.read(args[2]) ?? []
+    let private = std.sys.Fs.read(args[3]) ?? []
+    let who = try { vtls.ServerIdentity.from_pem(chain.view_of(), private.view_of(), ["localhost"])? } catch { e => return "identity $e" }
+    let ids = Vec.new_linear<vtls.ServerIdentity>()
+    ids.push_linear(move who)
+    let tls = try { vtls.TlsServer.from_config(vtls.ServerConfig { identities: ids, alpn: ["h3"] })? } catch { e => return "config $e" }
+    let s = Server { router: quic.Router.new(quic.Config { idle_ms: 30000 }, random32(), random32()), tls, guests: Vec.new_linear<Guest>(), pattern: Pattern.new(), served: 0, requests: 0, log: "" }
+    let why = try {
+        let at = std.sys.SocketAddr.parse_bytes("${option(args, "bind") ?? "127.0.0.1"}:${args[1]}")?
+        s.go(at, number(args, "seconds", 60) * 1_000_000_000, number(args, "guests", std.u64.MAX))?
+        "ok"
+    } catch { std.sys.IoError { .. } => "network error", std.Malformed { .. } => "bad address" }
+    let Server { tls: old, guests, served, requests, log, .. } = move s
+    Vec.drain_with<Guest>(move guests) { move g => { let Guest { link, .. } = g; link.free() } }
+    old.close()
+    "$log$why served $served requests $requests"
+}
+
+fn Server.go(mut s: Server, home: std.sys.SocketAddr, life: u64, last: u64) needs { std.sys.Host } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let fd = open_socket(home)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? ()
+    std.sys.Stdio.write_out("ready\n") ?? ()
+    let start = std.sys.Clock.now()
+    let b = std.bytes.Bytes.with_capacity(65536)
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let ready: Vec<std.sys.PollEvent> = []
+    while std.sys.Clock.now() - start < life && (s.served < last || s.guests.len() > 0) {
+        let now = std.sys.Clock.now()
+        let at = now + 100_000_000
+        for i in 0..s.guests.len() { at = std.num.min(at, s.guests[i].link.wake_at()) }
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(at - std.num.min(at, now))) ?? 0
+        if ready.len() > 0 {
+            for _ in 0..64 {
+                b.clear()
+                let info = std.sys.Net.recv_from(fd, mut b, 65535) catch { std.sys.IoError { .. } => break }
+                s.take(fd, info.addr, b.view_of())
+            }
+        }
+        let i: u64 = 0
+        while i < s.guests.len() {
+            let late = std.sys.Clock.now()
+            if late >= s.guests[i].link.wake_at() { s.guests[i].link.wake(late) }
+            while s.guests[i].link.next_event(late) is .Some(e) { s.requests += s.guests[i].handle(move e, s.pattern, late) }
+            flush(mut s.guests[i].link, fd, mut out)
+            s.router.sync(s.guests[i].number, mut s.guests[i].link.quic)
+            if s.guests[i].link.is_over() {
+                let g = s.guests.swap_remove(i) catch { std.NotFound { .. } => break }
+                let Guest { number: n, link, log, .. } = g
+                s.log.push(log)
+                s.router.forget(n)
+                link.free()
+            } else { i += 1 }
+        }
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Server.take(mut s: Server, fd: std.os.Fd, from: std.sys.SocketAddr, bytes: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match s.router.route(s.tls, 0, from, bytes, now, std.sys.Clock.wall()) {
+        .Known { number: n } => for i in 0..s.guests.len() {
+            if s.guests[i].number == n { s.guests[i].link.datagram(0, from, bytes, now); break }
+        }
+        .New { number: n, conn } => {
+            let link = h3link.Link.new(move conn, h3.Config { server: true, webtransport: true })
+            link.datagram(0, from, bytes, now)
+            s.guests.push(Guest { number: n, link, tasks: [], log: "" })
+            s.served += 1
+        }
+        .Reply { bytes: answer } => { let _ = std.sys.Net.send_to(fd, from, answer) ?? 0 }
+        .Drop => ()
+    }
+}
+
+fn Guest.task(g: Guest, id: u64) -> Option<u64> { g.tasks.find_index({ t => t.id == id }) }
+
+fn Guest.drop_task(mut g: Guest, id: u64) { if g.task(id) is .Some(k) { let _ = g.tasks.swap_remove(k) catch { std.NotFound { .. } => return } } }
+
+/// Answers 1 for a request.
+fn Guest.handle(mut g: Guest, move e: h3.Event, pattern: Pattern, now: u64) -> u64 {
+    match move e {
+        .Headers { stream, head, fields } => {
+            if head is .Request { g.route(stream, fields, pattern, now) catch { h3.Refused.Malformed | h3.Refused.TooLarge | h3.Refused.Closing | h3.Refused.NotAllowed | h3.Refused.NoStream => g.link.http.cancel(stream, h3.INTERNAL_ERROR) }; return 1 }
+            if head is .Trailers && g.task(stream) is .Some(k) && g.tasks[k].work is .Echo { g.link.http.trailers(stream, [h3.field("x-echo", h3.find_field(fields, "x-sum") ?? "")]) ?? (); g.drop_task(stream) }
+        }
+        .Data { stream, bytes } => if g.task(stream) is .Some(k) && g.tasks[k].work is .Echo {
+            g.link.http.send(stream, bytes.view_of(), false) ?? ()
+            if g.link.waiting(stream, now) > BACKLOG { g.link.pause(stream, true) }
+        }
+        .End { stream } => if g.task(stream) is .Some(k) && !(g.tasks[k].work is .Page { .. }) {
+            if g.tasks[k].work is .Echo { g.link.http.send(stream, [], true) ?? () }
+            g.drop_task(stream)
+        }
+        .Writable { stream } => {
+            g.link.pause(stream, false)
+            g.page(stream, pattern, now)
+        }
+        .Reset { stream, code } => if g.task(stream) is .Some(_) {
+            g.link.http.cancel(stream, code)
+            g.drop_task(stream)
+        }
+        // What is left of the request is read and thrown away.
+        .Stopped { stream, .. } => { g.link.pause(stream, false); g.drop_task(stream) }
+        .Datagram { stream, bytes } => g.link.http.send_datagram(stream, bytes.view_of()) ?? ()
+        .Session { session } => {
+            let id = g.link.http.open_stream(session, false) ?? return 0
+            g.link.http.send(id, "welcome", true) ?? ()
+        }
+        .SessionStream { stream, bidi, .. } => g.tasks.push(Task { id: stream, work: if bidi { .Echo } else { .Listen }, session: true })
+        .SessionEnded { code, reason, .. } => {
+            g.log = "session ended $code $reason\n"
+            g.tasks = [t for t in g.tasks if !t.session]
+        }
+        _ => ()
+    }
+    0
+}
+
+fn Guest.page(mut g: Guest, stream: u64, pattern: Pattern, now: u64) {
+    let k = g.task(stream) ?? return
+    while g.tasks[k].work is .Page { sent, size } {
+        let n = std.num.min(size - sent, PIECE)
+        g.link.http.send(stream, pattern.at(sent, n), sent + n == size) catch { h3.Refused.Malformed | h3.Refused.TooLarge | h3.Refused.Closing | h3.Refused.NotAllowed | h3.Refused.NoStream => { g.drop_task(stream); return } }
+        if sent + n == size { g.drop_task(stream); return }
+        g.tasks[k].work = .Page { sent: sent + n, size }
+        if g.link.waiting(stream, now) > 0 { return }
+    }
+}
+
+/// What this server has: `/N` with N bytes, `/big` with 3 MiB, an echo, and what the comparisons ask for.
+fn Guest.route(mut g: Guest, stream: u64, fields: Vec<h3.Field>, pattern: Pattern, now: u64) fails { h3.Refused } {
+    let path = h3.find_field(fields, ":path") ?? "/"
+    let ok: Vec<h3.Field> = [h3.field(":status", "200"), h3.field("server", "h3web")]
+    match path {
+        "/echo" | "/datagram" | "/trailers" => {
+            g.link.http.respond(stream, ok, false)?
+            g.tasks.push(Task { id: stream, work: .Echo })
+        }
+        "/head" => { ok.push(h3.field("content-length", "12345")); g.link.http.respond(stream, ok, true)? }
+        "/hints" => {
+            g.link.http.respond(stream, [h3.field(":status", "103"), h3.field("link", "</a.css>")], false)?
+            g.link.http.respond(stream, ok, true)?
+        }
+        "/dump" => {
+            let out = std.bytes.Bytes.new()
+            for f in fields { out.push_str("${f.name}: ${f.value}\n") }
+            g.link.http.respond(stream, ok, false)?
+            g.link.http.send(stream, out.view_of(), true)?
+        }
+        "/reset" => { g.link.http.respond(stream, ok, false)?; g.link.http.cancel(stream, h3.REQUEST_CANCELLED) }
+        "/goaway" => { g.link.http.shutdown(); g.link.http.respond(stream, ok, true)? }
+        "/no" => g.link.http.respond(stream, [h3.field(":status", "403")], true)?
+        "/wt" => g.link.http.accept_session(stream, [])?
+        _ => {
+            let n = if path == "/big" { 3145728u64 } else { if path.starts_with("/") { std.num.parse_u64(path[1..path.len()]) ?? std.u64.MAX } else { std.u64.MAX } }
+            if g.link.http.wants_session(stream) || n == std.u64.MAX { g.link.http.respond(stream, [h3.field(":status", "404")], true)?; return }
+            ok.push(h3.field("content-length", "$n"))
+            let alone = n == 0 || (h3.find_field(fields, ":method") ?? "") == "HEAD"
+            g.link.http.respond(stream, ok, alone)?
+            if alone { return }
+            g.tasks.push(Task { id: stream, work: .Page { sent: 0, size: n } })
+            g.page(stream, pattern, now)
+        }
+    }
+}

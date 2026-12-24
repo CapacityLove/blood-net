@@ -8,6 +8,7 @@ Network protocols for [Blood](https://github.com/anomalyco/blood), written in Bl
 | Package | What it is | Checked against |
 |---|---|---|
 | [`quic`](quic) | QUIC version 1, client and server | quic-go 0.67, ngtcp2 1.27 |
+| [`h3`](h3) | HTTP/3 and WebTransport, client and server, over `quic` or another QUIC | quic-go/http3 0.67, webtransport-go 0.14, ngtcp2 1.27, curl, ls-qpack |
 
 Its sister is [blood-rtc](https://github.com/CapacityLove/blood-rtc): WebRTC, and the TLS that is used here.
 

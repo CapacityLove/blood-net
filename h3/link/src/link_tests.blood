@@ -1,0 +1,297 @@
+namespace h3link
+
+// A root and a certificate for localhost, made for these tests only; the key protects nothing.
+priv const ROOT: str = "-----BEGIN CERTIFICATE-----\nMIIBjzCCATWgAwIBAgIUYyF9Ys7RRHLk+Uuqr9KlsHiIrX0wCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJdGVzdCByb290MCAXDTI2MTIyNDEzNTAyNFoYDzIwNTEwODE1\nMTM1MDI0WjAUMRIwEAYDVQQDDAl0ZXN0IHJvb3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAARuh5C7o8Lr20yZMpgcuXtrmB4W7pkSfAlq9bBcrPayEKVNhLvc32B1\ngbmNBzRM0hNwMynPsFVeLoH0ta3TkASho2MwYTAdBgNVHQ4EFgQU0uYFV373brYs\nUPPnG3DkAtZBywYwHwYDVR0jBBgwFoAU0uYFV373brYsUPPnG3DkAtZBywYwDwYD\nVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAgQwCgYIKoZIzj0EAwIDSAAwRQIg\nQkoEevvJfWPzf9f12qayWsKpZ6ugyhCgNnKx3GO37ycCIQC5rt3OQ8qXWlI/VmRg\naArt/GoKtIlQSxtr0MqdORQvkA==\n-----END CERTIFICATE-----\n"
+priv const CHAIN: str = "-----BEGIN CERTIFICATE-----\nMIIBuTCCAV+gAwIBAgIUCb957BEtQFLysgFEpLMPQXg+530wCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJdGVzdCByb290MCAXDTI2MTIyNDEzNTAyNFoYDzIwNTEwODE1\nMTM1MDI0WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO\nPQMBBwNCAAQOw3FJs0J9aAT867EUS6TGhjM1Ido5WX5Ga9EYh58KzU5yb7gGjO9C\nSZ4bPvKOsW5Bhsu1uu9rZLaN9PiwwVYGo4GMMIGJMBQGA1UdEQQNMAuCCWxvY2Fs\naG9zdDAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwDAYDVR0T\nAQH/BAIwADAdBgNVHQ4EFgQUOJ0Nj82E9d/A1gAGmZHmIktzwm8wHwYDVR0jBBgw\nFoAU0uYFV373brYsUPPnG3DkAtZBywYwCgYIKoZIzj0EAwIDSAAwRQIhALQth4gq\nnqFFwwHM3Ad8JOGVsVuiSWNXjxrYF5aRzFe5AiBzc4ZoQ9CTHCEtDIKRnoS7JRIo\nyaWlIcM2rXj/AmIWZw==\n-----END CERTIFICATE-----\n"
+priv const KEY: str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgP+eRDhkLyI8jI9PV\nlgK65gBw7A3JZC3pgESQcgiijm6hRANCAAQOw3FJs0J9aAT867EUS6TGhjM1Ido5\nWX5Ga9EYh58KzU5yb7gGjO9CSZ4bPvKOsW5Bhsu1uu9rZLaN9PiwwVYG\n-----END PRIVATE KEY-----\n"
+
+
+priv const WALL: i64 = 1_800_000_000_000_000_000
+
+@derive(Copy)
+priv struct Bad {}
+
+priv struct Flying { at: u64, up: bool, bytes: Vec<u8> }
+
+priv struct Net { a: Link, b: Link, now: u64, seed: u64, loss: u64, flying: Vec<Flying> }
+
+priv fn addr(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
+
+/// Two connections; the server's comes from a router with the client's first datagram, and lives on without it.
+priv fn net(config: quic.Config, loss: u64, webtransport: bool = false) -> Net fails { Bad } {
+    let roots = try { vtls.TrustStore.from_pem(ROOT)? } catch { e => fail Bad {} }
+    let name = try { vtls.ServerName.parse("localhost")? } catch { vtls.BadServerName { .. } => fail Bad {} }
+    let who = try { vtls.ServerIdentity.from_pem(CHAIN, KEY, ["localhost"])? } catch { e => fail Bad {} }
+    let ids = Vec.new_linear<vtls.ServerIdentity>()
+    ids.push_linear(move who)
+    let tls = try { vtls.TlsServer.from_config(vtls.ServerConfig { identities: ids, alpn: ["h3"] })? } catch { e => fail Bad {} }
+    let c = vtls.Client.from_config(vtls.ClientConfig { server_name: name, roots, alpn: ["h3"] })
+    let conn = quic.Conn.client(c, config, [1; 32], 0, addr(9), 1000, std.time.Timestamp { ns: WALL }) catch { vtls.QuicTlsFailed { .. } => { c.close(); tls.close(); fail Bad {} } }
+    c.close()
+    let a = Link.new(move conn, h3.Config { server: false, webtransport })
+    let router = quic.Router.new(config, [2; 32], [9; 32])
+    let first = std.bytes.Bytes.new()
+    // Large key shares take two datagrams.
+    let _ = a.transmit(1000, mut first, 1)
+    match move router.route(tls, 0, addr(1), first.view_of(), 1000, std.time.Timestamp { ns: WALL }) {
+        .New { conn: up, .. } => {
+            tls.close()
+            let b = Link.new(move up, h3.Config { server: true, webtransport })
+            b.datagram(0, addr(1), first.view_of(), 1000)
+            Net { a, b, now: 1000, seed: 77, loss, flying: [] }
+        }
+        .Known { .. } | .Reply { .. } | .Drop => { tls.close(); a.free(); fail Bad {} }
+    }
+}
+
+priv fn Net.free(move n: Net) {
+    let Net { a, b, .. } = n
+    a.free()
+    b.free()
+}
+
+@overflow(wrap)
+priv fn Net.lost(mut n: Net) -> bool {
+    n.seed = n.seed * 6364136223846793005 + 1442695040888963407
+    (n.seed >> 33) % 100 < n.loss
+}
+
+/// Moves time to the next thing that happens. Datagrams take 5 ms.
+priv fn Net.step(mut n: Net) {
+    let out = std.bytes.Bytes.new()
+    for up in [true, false] {
+        loop {
+            out.clear()
+            let .Some(t) = (if up { n.a.transmit(n.now, mut out, 8) } else { n.b.transmit(n.now, mut out, 8) }) else { break }
+            let at: u64 = 0
+            while at < out.len() {
+                let end = std.num.min(at + t.size, out.len())
+                if !n.lost() { n.flying.push(Flying { at: n.now + 5_000_000, up, bytes: std.slice.to_vec(out.view_of()[at..end]) }) }
+                at = end
+            }
+        }
+    }
+    let next = std.num.min(n.a.wake_at(), n.b.wake_at())
+    for f in n.flying { next = std.num.min(next, f.at) }
+    n.now = std.num.max(n.now + 1000, std.num.min(next, n.now + 1_000_000_000))
+    let due = std.mem.replace<Vec<Flying>>(mut n.flying, [])
+    for f in due {
+        if f.at > n.now { n.flying.push(f.clone()) } else if f.up { n.b.datagram(0, addr(1), f.bytes.view_of(), n.now) } else { n.a.datagram(0, addr(9), f.bytes.view_of(), n.now) }
+    }
+    if n.now >= n.a.wake_at() { n.a.wake(n.now) }
+    if n.now >= n.b.wake_at() { n.b.wake(n.now) }
+}
+
+priv fn get(path: str) -> Vec<h3.Field> { [h3.field(":method", "POST"), h3.field(":scheme", "https"), h3.field(":authority", "a"), h3.field(":path", path)] }
+
+/// The server answers every request with an echo.
+priv fn Net.echo(mut n: Net) {
+    while n.b.next_event(n.now) is .Some(e) {
+        match move e {
+            .Headers { stream, .. } => n.b.http.respond(stream, [h3.field(":status", "200")], false) ?? ()
+            .Data { stream, bytes } => n.b.http.send(stream, bytes.view_of(), false) ?? ()
+            .End { stream } => n.b.http.send(stream, [], true) ?? ()
+            _ => ()
+        }
+    }
+}
+
+test "echoes with loss, over fewer streams than requests" {
+    let n = net(quic.Config { streams_bidi: 3 }, 5)?
+    let ok = try { n.echoes()?; true } catch { h3.Refused.Malformed | h3.Refused.TooLarge | h3.Refused.Closing | h3.Refused.NotAllowed | h3.Refused.NoStream => false }
+    n.free()
+    assert ok
+}
+
+priv fn Net.echoes(mut n: Net) fails { h3.Refused } {
+    let body = [(i % 251).to_u8() for i in 0u64..70000]
+    let got: Vec<Vec<u8>> = []
+    for i in 0..20u64 {
+        let id = n.a.http.request(get("/$i"), false)?
+        assert id == i * 4
+        n.a.http.send(id, body.view_range(0, i * 3500), true)?
+        got.push([])
+    }
+    let ended: u64 = 0
+    for _ in 0..20000u64 {
+        while n.a.next_event(n.now) is .Some(e) {
+            match move e {
+                .Data { stream, bytes } => for b in bytes { got[stream / 4].push(b) }
+                .End { .. } => ended += 1
+                .Reset { .. } | .Closed { .. } => { assert false }
+                _ => ()
+            }
+        }
+        if ended == 20 { break }
+        n.step()
+        n.echo()
+    }
+    assert ended == 20
+    for i in 0..20u64 { assert got[i].view_of() == body.view_range(0, i * 3500) }
+    for _ in 0..50u64 { n.step(); n.echo(); while n.a.next_event(n.now) is .Some(_) { } }
+    // Only the control streams are left.
+    assert n.a.http.active() == 0 && n.a.lanes.len() == 6 && n.b.lanes.len() == 6
+}
+
+/// The server sends `total` bytes on each stream that asked, as far as there is room; `sent` counts them.
+priv fn Net.offer(mut n: Net, mut sent: Vec<Option<u64>>, total: u64) fails { h3.Refused } {
+    let piece = [7u8; 10000]
+    while n.b.next_event(n.now) is .Some(e) {
+        if e is .Headers { stream, .. } {
+            n.b.http.respond(stream, [h3.field(":status", "200")], false)?
+            sent[stream / 4] = .Some(0)
+        }
+    }
+    for k in 0..sent.len() {
+        let at = sent[k] ?? continue
+        while at < total && n.b.waiting(k * 4, n.now) == 0 {
+            at += 10000
+            n.b.http.send(k * 4, piece, at == total)?
+        }
+        sent[k] = .Some(at)
+    }
+}
+
+test "a client that does not read holds the server back, on one stream without the others" {
+    let small = quic.Config { window: 2000000, stream_window: 400000, send_buffer: 200000 }
+    let n = net(small, 0)?
+    let ok = try { n.hold_back()?; true } catch { h3.Refused.Malformed | h3.Refused.TooLarge | h3.Refused.Closing | h3.Refused.NotAllowed | h3.Refused.NoStream => false }
+    n.free()
+    assert ok
+}
+
+priv fn Net.hold_back(mut n: Net) fails { h3.Refused } {
+    let _ = n.a.http.request(get("/0"), true)?
+    let _ = n.a.http.request(get("/1"), true)?
+    let sent: Vec<Option<u64>> = [.None, .None]
+    let total: u64 = 5000000
+    let got: Vec<u64> = [0, 0]
+    // Nobody asks the client for events once the requests are out.
+    while n.now < 3_000_000_000 {
+        if sent[1] is .None { while n.a.next_event(n.now) is .Some(_) { } }
+        n.step()
+        n.offer(mut sent, total)?
+    }
+    // Two windows, two send buffers, and what waits in the links.
+    for x in sent { let y = x ?? 0; assert std.num.clamp(y, 400000, 1000000) == y }
+    n.a.pause(0, true)
+    let ends: u64 = 0
+    while n.now < 13_000_000_000 {
+        while n.a.next_event(n.now) is .Some(e) {
+            if e is .Data { stream, bytes } { got[stream / 4] += bytes.len() }
+            if e is .End { .. } { ends += 1 }
+        }
+        n.step()
+        n.offer(mut sent, total)?
+    }
+    assert got[1] == total && ends == 1
+    assert got[0] < 1000000 && (sent[0] ?? 0) < 1300000
+    n.a.pause(0, false)
+    while n.now < 23_000_000_000 {
+        while n.a.next_event(n.now) is .Some(e) {
+            if e is .Data { stream, bytes } { got[stream / 4] += bytes.len() }
+            if e is .End { .. } { ends += 1 }
+        }
+        n.step()
+        n.offer(mut sent, total)?
+    }
+    assert got[0] == total && ends == 2
+}
+
+test "a body cut by a reset does not look complete" {
+    for wait in 0..30u64 {
+        let n = net(quic.Config {}, 0)?
+        let ok = try { n.cut(wait)?; true } catch { h3.Refused.Malformed | h3.Refused.TooLarge | h3.Refused.Closing | h3.Refused.NotAllowed | h3.Refused.NoStream => false }
+        n.free()
+        assert ok
+    }
+}
+
+/// The server cancels its answer `wait` steps after it began; the client looks at what came only later.
+priv fn Net.cut(mut n: Net, wait: u64) fails { h3.Refused } {
+    let id = n.a.http.request(get("/"), true)?
+    let steps: u64 = 0
+    let ended = false
+    let was_reset = false
+    for _ in 0..200u64 {
+        while n.b.next_event(n.now) is .Some(e) {
+            if e is .Headers { stream, .. } {
+                n.b.http.respond(stream, [h3.field(":status", "200")], false)?
+                n.b.http.send(stream, [1u8; 50000], false)?
+                steps = 1
+            }
+        }
+        if steps > 0 { steps += 1 }
+        if steps == wait + 2 { n.b.http.cancel(id, h3.INTERNAL_ERROR) }
+        if steps == 0 || steps > wait + 20 {
+            while n.a.next_event(n.now) is .Some(e) {
+                if e is .End { .. } { ended = true }
+                if e is .Reset { code, .. } { was_reset = true; assert code == h3.INTERNAL_ERROR }
+            }
+        }
+        n.step()
+    }
+    assert was_reset
+    assert !ended
+}
+
+test "the end of the connection reaches both" {
+    let n = net(quic.Config {}, 0)?
+    for _ in 0..30u64 { n.step(); n.echo(); while n.a.next_event(n.now) is .Some(_) { } }
+    n.a.close(n.now)
+    let closed: u64 = 0
+    for _ in 0..30u64 {
+        n.step()
+        while n.b.next_event(n.now) is .Some(e) { if e is .Closed { code, .. } { closed = code } }
+    }
+    assert closed == h3.NO_ERROR
+    let why = n.b.ended() ?? End { app: false, code: 0, reason: "" }
+    assert why.app && why.code == h3.NO_ERROR
+    n.free()
+}
+
+test "a stream that ends with its session is not taken for a new one" {
+    let n = net(quic.Config {}, 0, true)?
+    let ok = try { n.crossed()?; true } catch { h3.Refused.Malformed | h3.Refused.TooLarge | h3.Refused.Closing | h3.Refused.NotAllowed | h3.Refused.NoStream => false }
+    n.free()
+    assert ok
+}
+
+priv fn Net.crossed(mut n: Net) fails { h3.Refused } {
+    for _ in 0..30u64 { n.step(); while n.a.next_event(n.now) is .Some(_) { }; while n.b.next_event(n.now) is .Some(_) { } }
+    let session = n.a.http.connect_session("a", "/", [])?
+    for _ in 0..30u64 {
+        n.step()
+        while n.a.next_event(n.now) is .Some(_) { }
+        while n.b.next_event(n.now) is .Some(e) { if e is .Headers { stream, .. } { n.b.http.accept_session(stream, [])? } }
+    }
+    let id = n.a.http.open_stream(session, true)?
+    n.a.http.send(id, "hi", false)?
+    let came: u64 = 0
+    for _ in 0..30u64 { n.step(); while n.b.next_event(n.now) is .Some(e) { if e is .Data { bytes, .. } { came += bytes.len() } } }
+    assert came == 2
+    // The close message (code 7), and right after it bytes that look like DATA at the start of a request.
+    let close: [u8; 9] = [0, 7, 0x68, 0x43, 4, 0, 0, 0, 7]
+    assert n.a.quic.write(session, close) == 9
+    assert n.a.quic.write(id, [0u8, 1, 120]) == 3
+    for _ in 0..10u64 { n.step() }
+    let ended = false
+    for _ in 0..30u64 {
+        while n.b.next_event(n.now) is .Some(e) {
+            if e is .SessionEnded { code, .. } { ended = code == 7 }
+            assert !(e is .Closed { .. })
+        }
+        n.step()
+    }
+    assert ended
+}
+
+test "acknowledgements do not pile up for a peer that allows no streams" {
+    let n = net(quic.Config { streams_uni: 0 }, 0)?
+    for _ in 0..20u64 { n.step(); while n.b.next_event(n.now) is .Some(_) { } }
+    let zeros = [0u8; 10000]
+    for _ in 0..40u64 { n.b.write(11, zeros, false) }
+    let over = n.b.http.is_over()
+    n.free()
+    assert over
+}

@@ -1,0 +1,307 @@
+/// One HTTP/3 connection over one QUIC connection. Datagrams and the time go in, datagrams and events come out.
+///
+/// Make requests and answers on `http`, take the events from [[Link.next_event]], and send what [[Link.transmit]] gives.
+/// `quic` is there for its counters, certificate and migration; its streams belong to this package.
+namespace h3link
+
+pub struct Link {
+    pub quic: quic.Conn
+    pub http: h3.Conn
+    priv lanes: Vec<Lane> = []
+    priv index: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    /// Streams that QUIC did not let us open yet, in order: both ways, one way.
+    priv shut: [std.VecDeque<u64>; 2] = [std.VecDeque.new<u64>(), std.VecDeque.new<u64>()]
+    /// Streams to read from, in turn.
+    priv ready: std.VecDeque<u64> = std.VecDeque.new<u64>()
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv limit: u64
+    priv end: Option<End> = .None
+}
+
+/// How the QUIC connection ended. `app` tells an HTTP/3 code from one of the transport.
+pub struct End { pub app: bool, pub code: u64, pub reason: str }
+
+/// What the link keeps of a stream.
+priv struct Lane {
+    priv id: u64
+    priv open: bool = true
+    /// Bytes that QUIC had no room for, from `at` on.
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv at: u64 = 0
+    priv fin: bool = false
+    /// What to do as soon as it opens.
+    priv reset: Option<u64> = .None
+    priv stop: Option<u64> = .None
+    /// Somebody was told that there is no room.
+    priv asked: bool = false
+    /// Bytes given to HTTP/3 that the application has not taken.
+    priv unused: u64 = 0
+    /// QUIC has bytes, and the stream is in the link's list.
+    priv ready: bool = false
+    priv queued: bool = false
+    priv paused: bool = false
+    priv heard: bool = false
+    priv said: bool = false
+}
+
+/// `transport` may be new or connected already, but no stream of it may be in use. Its ALPN is `h3`. HTTP Datagrams and
+/// WebTransport need `datagrams` in its settings too.
+pub fn Link.new(move transport: quic.Conn, config: h3.Config) -> Link {
+    // A header section has to fit whole.
+    Link { quic: transport, http: h3.Conn.new(config), limit: std.num.max(262144, config.max_fields * 2) }
+}
+
+/// Wipes the keys. Close and transmit first.
+pub fn Link.free(move l: Link) {
+    let Link { quic: transport, .. } = l
+    transport.free()
+}
+
+/// Ends the connection. Send what `transmit` gives.
+pub fn Link.close(mut l: Link, now: u64) {
+    l.actions(now)
+    l.quic.close(h3.NO_ERROR, "", now)
+}
+
+/// Nothing more will come: `free` it.
+pub fn Link.is_over(l: Link) -> bool { l.quic.is_over() }
+
+pub fn Link.ended(l: Link) -> Option<End> { l.end.clone() }
+
+/// The bytes of our own that wait for QUIC to have room on this stream. When it is not 0, `Writable` will tell that it
+/// is again; an application that goes on writing meanwhile only fills memory.
+pub fn Link.waiting(mut l: Link, stream: u64, now: u64) -> u64 {
+    l.actions(now)
+    let i = l.index.lookup(stream) ?? return 0
+    let n = l.lanes[i].out.len() - l.lanes[i].at
+    if n > 0 { l.lanes[i].asked = true }
+    n
+}
+
+/// Stops or resumes reading one stream, so that its sender has to wait and others do not.
+pub fn Link.pause(mut l: Link, stream: u64, paused: bool) {
+    let i = l.index.lookup(stream) ?? return
+    l.lanes[i].paused = paused
+    l.queue(i)
+}
+
+/// Lists the stream for reading, if there is something to read and it may be read.
+priv fn Link.queue(mut l: Link, i: u64) {
+    if !l.lanes[i].ready || l.lanes[i].queued || l.lanes[i].paused || l.lanes[i].heard || l.lanes[i].unused >= l.limit { return }
+    l.lanes[i].queued = true
+    l.ready.push_back(l.lanes[i].id)
+}
+
+/// A datagram came to socket `sock`.
+pub fn Link.datagram(mut l: Link, sock: u32, from: std.sys.SocketAddr, bytes: [u8], now: u64) { l.quic.datagram(sock, from, bytes, now) }
+
+pub fn Link.wake_at(l: Link) -> u64 { l.quic.wake_at() }
+
+pub fn Link.wake(mut l: Link, now: u64) { l.quic.wake(now) }
+
+/// The next datagrams to send, as `quic.Conn.transmit`. Call it until it answers `None`, after everything else.
+pub fn Link.transmit(mut l: Link, now: u64, mut out: std.bytes.Bytes, max: u64) -> Option<quic.Transmit> requires max > 0 {
+    l.actions(now)
+    l.quic.transmit(now, mut out, max)
+}
+
+/// What happened. Data is read from QUIC only as fast as it is taken here.
+pub fn Link.next_event(mut l: Link, now: u64) -> Option<h3.Event> {
+    loop {
+        if l.http.next_event() is .Some(e) { return .Some(e) }
+        l.actions(now)
+        // What HTTP/3 makes of the news comes before any stream is read.
+        if !l.arrivals() && !l.reading(now) { return .None }
+    }
+}
+
+/// Tells HTTP/3 what QUIC says.
+priv fn Link.arrivals(mut l: Link) -> bool {
+    let any = false
+    while l.quic.poll() is .Some(e) {
+        any = true
+        match move e {
+            .Connected => {
+                if (l.quic.alpn() ?? "") != "h3" { l.http.fail_with(h3.GENERAL_PROTOCOL_ERROR, "the peer does not speak h3") }
+                l.open_more()
+            }
+            .MoreStreams { .. } => l.open_more()
+            .Opened { id } => if l.index.lookup(id) is .None {
+                let i = l.add(id)
+                l.lanes[i].said = !quic.is_bidi(id)
+            }
+            .Readable { id } => if l.index.lookup(id) is .Some(i) {
+                l.lanes[i].ready = true
+                l.queue(i)
+            }
+            .Writable { id } => l.push(id)
+            // It comes after what is left to read of the stream: `reading` must not take the loss for an end.
+            .Reset { id, code } => if l.index.lookup(id) is .Some(i) && !l.lanes[i].heard {
+                l.lanes[i].heard = true
+                l.lanes[i].ready = false
+                l.http.receive_reset(id, code)
+                l.tidy(id)
+            }
+            .Stopped { id, code } => if l.index.lookup(id) is .Some(i) {
+                l.mute(i)
+                l.http.receive_stop(id, code)
+                l.tidy(id)
+            }
+            .Datagram { bytes } => l.http.receive_datagram(bytes.view_of())
+            .Moved { .. } => ()
+            .Closed { app, code, reason } => {
+                l.http.receive_close(if app { code } else { h3.INTERNAL_ERROR }, reason)
+                l.end = .Some(End { app, code, reason })
+            }
+        }
+    }
+    any
+}
+
+/// About the most that is read before the events are given out: small frames make many.
+priv const PIECE: u64 = 65536
+
+/// Reads from the streams in turn, except where the application has left too much untaken.
+priv fn Link.reading(mut l: Link, now: u64) -> bool {
+    let any = false
+    let total: u64 = 0
+    while l.ready.pop_front() is .Some(id) {
+        let i = l.index.lookup(id) ?? continue
+        l.lanes[i].queued = false
+        // `queue` lists it again when that changes.
+        if !l.lanes[i].ready || l.lanes[i].paused || l.lanes[i].heard || l.lanes[i].unused >= l.limit { continue }
+        l.buf.clear()
+        let max = std.num.min(PIECE, l.limit - l.lanes[i].unused)
+        let over = l.quic.read(id, max, mut l.buf)
+        let n = l.buf.len()
+        l.lanes[i].unused += n
+        if over { l.lanes[i].heard = true }
+        l.lanes[i].ready = !over && n == max
+        l.queue(i)
+        if n == 0 && !over { continue }
+        l.http.receive(id, l.buf.view_of(), over)
+        l.tidy(id)
+        any = true
+        total += n
+        if total >= PIECE { break }
+        // It may have ended other streams.
+        l.actions(now)
+    }
+    any
+}
+
+/// Does what HTTP/3 asks for.
+priv fn Link.actions(mut l: Link, now: u64) {
+    while l.http.next_action() is .Some(a) {
+        match move a {
+            .Open { stream, bidi } => {
+                let i = l.add(stream)
+                l.lanes[i].heard = !bidi
+                l.lanes[i].open = false
+                l.shut[if bidi { 0u64 } else { 1u64 }].push_back(stream)
+                l.open_more()
+            }
+            .Write { stream, bytes, fin } => l.write(stream, bytes.view_of(), fin)
+            // Also after the end was given: QUIC may have much left to send.
+            .Reset { stream, code, keep } => if l.index.lookup(stream) is .Some(i) {
+                l.mute(i)
+                if l.lanes[i].open { l.quic.reset(stream, code, keep) } else { l.lanes[i].reset = .Some(code) }
+                l.tidy(stream)
+            }
+            .Stop { stream, code } => if l.index.lookup(stream) is .Some(i) && !l.lanes[i].heard {
+                l.lanes[i].heard = true
+                if l.lanes[i].open { l.quic.stop(stream, code) } else { l.lanes[i].stop = .Some(code) }
+                l.tidy(stream)
+            }
+            .Datagram { bytes } => { let _ = l.quic.send_datagram(bytes.view_of()) }
+            .Credit { stream, bytes } => if l.index.lookup(stream) is .Some(i) {
+                l.lanes[i].unused -= std.num.min(bytes, l.lanes[i].unused)
+                l.queue(i)
+            }
+            .Close { code, reason } => l.quic.close(code, reason, now)
+        }
+    }
+}
+
+priv fn Link.add(mut l: Link, id: u64) -> u64 {
+    l.index.insert(id, l.lanes.len())
+    l.lanes.push(Lane { id })
+    l.lanes.len() - 1
+}
+
+/// Nothing more of ours goes out on the stream.
+priv fn Link.mute(mut l: Link, i: u64) {
+    l.lanes[i].said = true
+    l.lanes[i].out.clear()
+    l.lanes[i].at = 0
+}
+
+/// Forgets a stream that is over on both sides.
+priv fn Link.tidy(mut l: Link, id: u64) {
+    let i = l.index.lookup(id) ?? return
+    if !l.lanes[i].heard || !l.lanes[i].said || !l.lanes[i].open { return }
+    let _ = l.index.remove(id)
+    let last = l.lanes.len() - 1
+    if i < last { l.index.insert(l.lanes[last].id, i) }
+    let _ = l.lanes.swap_remove(i) ?? return
+}
+
+/// Opens what waits to be opened, as far as the peer allows. The numbers come out as HTTP/3 expects them, because
+/// both sides count in order.
+priv fn Link.open_more(mut l: Link) {
+    for k in 0..2u64 {
+        while l.shut[k].len() > 0 {
+            let id = l.quic.open(k == 0) ?? break
+            let _ = l.shut[k].pop_front()
+            let i = l.index.lookup(id) ?? continue
+            l.lanes[i].open = true
+            if l.lanes[i].stop is .Some(code) { l.quic.stop(id, code) }
+            if l.lanes[i].reset is .Some(code) { l.quic.reset(id, code) }
+            l.push(id)
+        }
+    }
+}
+
+fn Link.write(mut l: Link, id: u64, bytes: [u8], fin: bool) {
+    let i = l.index.lookup(id) ?? return
+    if l.lanes[i].said { return }
+    if fin { l.lanes[i].fin = true }
+    let took: u64 = if l.lanes[i].open && l.lanes[i].out.is_empty() { l.quic.write(id, bytes) } else { 0 }
+    if took < bytes.len { l.lanes[i].out.push_bytes(bytes[took..bytes.len]) }
+    // Acknowledgements for a peer that takes none of them would pile up on our control and QPACK streams.
+    if !quic.is_bidi(id) && id / 4 < 3 && l.lanes[i].out.len() > 262144 { l.http.fail_with(h3.EXCESSIVE_LOAD, "the peer does not read its control streams") }
+    if l.lanes[i].open && l.lanes[i].out.is_empty() { l.finish(i) }
+}
+
+/// Goes on with the bytes that wait.
+priv fn Link.push(mut l: Link, id: u64) {
+    let i = l.index.lookup(id) ?? return
+    if l.lanes[i].said { l.tidy(id); return }
+    let at = l.lanes[i].at
+    let n = l.lanes[i].out.len()
+    if at < n { at += l.quic.write(id, l.lanes[i].out.view_of()[at..n]) }
+    if at < n {
+        l.lanes[i].at = at
+        // Not after every write: that would copy the rest each time.
+        if at * 2 >= n {
+            l.lanes[i].out.consume(at)
+            l.lanes[i].at = 0
+        }
+        return
+    }
+    l.lanes[i].out.clear()
+    l.lanes[i].at = 0
+    if l.lanes[i].asked {
+        l.lanes[i].asked = false
+        l.http.receive_room(id)
+    }
+    l.finish(i)
+}
+
+priv fn Link.finish(mut l: Link, i: u64) {
+    if !l.lanes[i].fin || l.lanes[i].said { return }
+    let id = l.lanes[i].id
+    l.lanes[i].said = true
+    l.quic.finish(id)
+    l.tidy(id)
+}

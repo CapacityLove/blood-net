@@ -1,0 +1,114 @@
+namespace h3
+
+priv fn unhex(s: str) -> Vec<u8> { std.enc.hex_decode_vec(s) catch { std.Malformed { .. } => { assert false; [] } } }
+
+priv fn hex_of(b: std.bytes.Bytes) -> str { std.enc.hex_str(b.view_of()) }
+
+priv fn shown(fields: Vec<Field>) -> str {
+    let out = ""
+    for f in fields { out = "${out}${f.name}=${f.value};" }
+    out
+}
+
+test "variable-length integers of RFC 9000, A.1" {
+    for (raw, v) in [("c2197c5eff14e88c", 151288809941952652u64), ("9d7f3e7d", 494878333), ("7bbd", 15293), ("25", 37)] {
+        let at: u64 = 0
+        let b = unhex(raw)
+        assert read_varint(b.view_of(), mut at) == .Some(v) && at == b.len()
+        let out = std.bytes.Bytes.new()
+        push_varint(mut out, v)
+        assert hex_of(out) == raw
+        at = 0
+        assert read_varint(b.view_of()[0..b.len() - 1], mut at) is .None && at == 0
+    }
+}
+
+test "Huffman code of RFC 7541, C.4 to C.6" {
+    for (raw, s) in [("f1e3c2e5f23a6ba0ab90f4ff", "www.example.com"), ("a8eb10649cbf", "no-cache"), ("25a849e95ba97d7f", "custom-key"), ("25a849e95bb8e8b4bf", "custom-value"), ("6402", "302"), ("d07abe941054d444a8200595040b8166e082a62d1bff", "Mon, 21 Oct 2013 20:13:21 GMT")] {
+        let out = std.bytes.Bytes.new()
+        huffman_encode(s, mut out)
+        assert hex_of(out) == raw && huffman_len(s) == out.len()
+        let back = std.bytes.Bytes.new()
+        assert huffman_decode(out.view_of(), mut back) && std.bytes.eq(back.view_of(), s)
+    }
+}
+
+test "Huffman code carries every byte, and refuses bad ends" {
+    let all = std.bytes.Bytes.new()
+    for i in 0..256u32 { all.push_byte(i.to_u8()) }
+    let out = std.bytes.Bytes.new()
+    huffman_encode(all.view_of(), mut out)
+    let back = std.bytes.Bytes.new()
+    assert huffman_decode(out.view_of(), mut back) && std.bytes.eq(back.view_of(), all.view_of())
+    // The end-of-string code, padding of eight ones, padding with a zero, and a code cut short.
+    for raw in ["ffffffff", "ffffffffff", "1fff", "18", "fffe"] {
+        let sink = std.bytes.Bytes.new()
+        assert !huffman_decode(unhex(raw).view_of(), mut sink)
+    }
+}
+
+test "the exchange of RFC 9204, Appendix B" {
+    let d = QpackDecoder.new(220)
+    assert shown(d.section(0, unhex("0000510b2f696e6465782e68746d6c").view_of(), 4096)? ?? []) == ":path=/index.html;"
+    assert d.take().is_empty()
+    // The section arrives first and waits for the table.
+    d.feed(unhex("3fbd01c00f7777772e6578616d706c652e636f6d").view_of())?
+    assert d.section(4, unhex("03811011").view_of(), 4096)? is .None
+    assert d.needed() == 2 && !d.ready(2)
+    d.feed(unhex("c10c2f73616d706c652f70617468").view_of())?
+    assert d.ready(2)
+    assert shown(d.section(4, unhex("03811011").view_of(), 4096)? ?? []) == ":authority=www.example.com;:path=/sample/path;"
+    assert std.enc.hex_str(d.take().view_of()) == "84"
+    d.feed(unhex("4a637573746f6d2d6b65790c637573746f6d2d76616c7565").view_of())?
+    assert std.enc.hex_str(d.take().view_of()) == "01"
+    d.feed(unhex("02").view_of())?
+    assert shown(d.section(8, unhex("050080c181").view_of(), 4096)? ?? []) == ":authority=www.example.com;:path=/;custom-key=custom-value;"
+    assert std.enc.hex_str(d.take().view_of()) == "88"
+    // B.5: the first entry is dropped for the new one.
+    d.feed(unhex("810d637573746f6d2d76616c756532").view_of())?
+    assert d.t.size == 215 && d.t.inserted == 5
+}
+
+test "decoder limits" {
+    let d = QpackDecoder.new(100)
+    // More room than we offered; an entry that does not fit; a duplicate of nothing; a static name that does not exist.
+    for raw in ["3f46", "3f45c07f0100", "3f4500", "3f45ff2400"] {
+        let bad = QpackDecoder.new(100)
+        let refused = try { bad.feed(unhex(raw).view_of())?; false } catch { QpackError.Broken => true, QpackError.TooLarge => false }
+        assert refused || raw == "3f45c07f0100"
+    }
+    // A section over the limit, by length and by the cost of a field.
+    let large = try { let _ = d.section(0, unhex("0000510b2f696e6465782e68746d6c").view_of(), 40)?; false } catch { QpackError.TooLarge => true, QpackError.Broken => false }
+    assert large
+    let many = try { let _ = d.section(0, unhex("0000d1d1").view_of(), 80)?; false } catch { QpackError.TooLarge => true, QpackError.Broken => false }
+    assert many
+    // References to a table that is empty.
+    for raw in ["0200", "000080", "000010", "0000ff24", "00", ""] {
+        let broken = try { let _ = d.section(0, unhex(raw).view_of(), 4096)?; false } catch { QpackError.TooLarge => false, QpackError.Broken => true }
+        assert broken || raw == "0200"
+    }
+}
+
+test "the encoder reuses fields once they are acknowledged, and keeps secrets out" {
+    let e = QpackEncoder.new()
+    let d = QpackDecoder.new(4096)
+    e.configure(4096, 0, 4096)
+    let fields: Vec<Field> = [field("user-agent", "blood"), field("x-id", "one"), Field { name: "authorization", value: "token", secret: true }]
+    let sizes: Vec<u64> = []
+    for i in 0..3u64 {
+        let b = std.bytes.Bytes.new()
+        e.encode(i * 4, fields, mut b)
+        d.feed(e.take().view_of())?
+        let got = d.section(i * 4, b.view_of(), 4096)? ?? []
+        assert shown(got) == shown(fields) && got[2].secret && !got[1].secret
+        e.feed(d.take().view_of())?
+        sizes.push(b.len())
+    }
+    assert sizes[1] < sizes[0] && sizes[2] == sizes[1]
+    assert e.t.inserted == 2 && e.sent.is_empty()
+    // An acknowledgement of a section that was never sent, or of entries that do not exist.
+    for raw in ["a8", "05", "00"] {
+        let refused = try { e.feed(unhex(raw).view_of())?; false } catch { QpackError.Broken => true, QpackError.TooLarge => false }
+        assert refused
+    }
+}

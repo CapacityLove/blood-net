@@ -1,0 +1,7 @@
+/// Runs h3 for a program in another language, over standard input and output.
+Package {
+    name: "h3drive"
+    src: "src"
+    entry: "h3drive.main"
+    deps: [Dep { name: "h3" }]
+}

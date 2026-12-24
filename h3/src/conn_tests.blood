@@ -1,0 +1,507 @@
+namespace h3
+
+/// Two connections joined by a transport that cuts everything into parts of `cut` bytes.
+priv struct Pair { a: Conn, b: Conn, cut: u64 = 7, seen_a: Vec<Event> = [], seen_b: Vec<Event> = [], credit: u64 = 0, wrote: u64 = 0, deaf_a: Vec<u64> = [], deaf_b: Vec<u64> = [] }
+
+priv fn new_pair(wt: bool) -> Pair {
+    Pair { a: Conn.new(Config { server: false, webtransport: wt }), b: Conn.new(Config { server: true, webtransport: wt }) }
+}
+
+priv fn listed(xs: Vec<u64>, x: u64) -> bool { for y in xs { if x == y { break true } } else { false } }
+
+/// Does what `from` asks for. Neither side hears more of a stream that it has stopped.
+priv fn carry(mut from: Conn, mut to: Conn, cut: u64, mut wrote: u64, mut credit: u64, mut deaf: Vec<u64>, to_deaf: Vec<u64>) -> bool {
+    let moved = false
+    while from.next_action() is .Some(x) {
+        moved = true
+        match move x {
+            .Open { .. } => ()
+            .Write { stream, bytes, fin } => {
+                wrote += bytes.len()
+                if listed(to_deaf, stream) { credit += bytes.len(); continue }
+                let at: u64 = 0
+                while at < bytes.len() {
+                    let n = std.num.min(cut, bytes.len() - at)
+                    to.receive(stream, bytes.view_of()[at..at + n], fin && at + n == bytes.len())
+                    at += n
+                }
+                if bytes.is_empty() { to.receive(stream, [], fin) }
+            }
+            .Reset { stream, code, .. } => if !listed(to_deaf, stream) { to.receive_reset(stream, code) }
+            .Stop { stream, code } => { deaf.push(stream); to.receive_stop(stream, code) }
+            .Datagram { bytes } => to.receive_datagram(bytes.view_of())
+            .Credit { bytes, .. } => credit += bytes
+            .Close { .. } => ()
+        }
+    }
+    moved
+}
+
+priv fn Pair.run(mut p: Pair) {
+    loop {
+        let one = carry(mut p.a, mut p.b, p.cut, mut p.wrote, mut p.credit, mut p.deaf_a, p.deaf_b)
+        let two = carry(mut p.b, mut p.a, p.cut, mut p.wrote, mut p.credit, mut p.deaf_b, p.deaf_a)
+        while p.a.next_event() is .Some(e) { p.seen_a.push(e) }
+        while p.b.next_event() is .Some(e) { p.seen_b.push(e) }
+        if !one && !two && p.a.actions.is_empty() && p.b.actions.is_empty() { break }
+    }
+}
+
+priv fn note(e: Event) -> str {
+    match e {
+        .Settings { .. } => "settings"
+        .Headers { stream, head, fields } => "${match head { .Request => "request", .Response => "response", .Interim => "interim", .Trailers => "trailers" }} ${stream} ${shown(fields)}"
+        .Data { stream, bytes } => "data ${stream} ${bytes.len()}"
+        .End { stream } => "end ${stream}"
+        .Reset { stream, code } => "reset ${stream} ${code}"
+        .Stopped { stream, code } => "stopped ${stream} ${code}"
+        .Datagram { stream, bytes } => "datagram ${stream} ${bytes.len()}"
+        .GoAway { id } => "goaway ${id}"
+        .Session { session } => "session ${session}"
+        .SessionStream { session, stream, bidi } => "stream ${session} ${stream} ${bidi}"
+        .SessionEnded { session, code, reason } => "ended ${session} ${code} ${reason}"
+        .Writable { stream } => "writable ${stream}"
+        .Closed { code, .. } => "closed ${code}"
+    }
+}
+
+/// The events since the last call, with the parts of a body added up.
+priv fn story(mut events: Vec<Event>) -> str {
+    let out = ""
+    let sum: u64 = 0
+    for e in events {
+        if e is .Data { bytes, .. } { sum += bytes.len(); continue }
+        if sum > 0 { out = "${out}body ${sum}, "; sum = 0 }
+        out = "${out}${note(e)}, "
+    }
+    if sum > 0 { out = "${out}body ${sum}, " }
+    events.clear()
+    out
+}
+
+priv fn get_fields(path: str) -> Vec<Field> { [field(":method", "GET"), field(":scheme", "https"), field(":authority", "a"), field(":path", path)] }
+
+test "a request with a body, interim responses and trailers" {
+    let p = new_pair(false)
+    let id = p.a.request(get_fields("/x"), false)?
+    p.a.send(id, [1u8; 1000], false)?
+    p.a.trailers(id, [field("x-sum", "1")])?
+    p.run()
+    assert story(mut p.seen_b) == "settings, request 0 :method=GET;:scheme=https;:authority=a;:path=/x;, body 1000, trailers 0 x-sum=1;, end 0, "
+    p.b.respond(id, [field(":status", "103")], false)?
+    p.b.respond(id, [field(":status", "200"), field("content-length", "5")], false)?
+    p.b.send(id, [2u8; 5], true)?
+    p.run()
+    assert story(mut p.seen_a) == "settings, interim 0 :status=103;, response 0 :status=200;content-length=5;, body 5, end 0, "
+    assert p.a.active() == 0 && p.b.active() == 0
+    // Every byte that came was given back to the window.
+    assert p.credit == p.wrote
+}
+
+test "calls out of turn are refused" {
+    let p = new_pair(false)
+    let early = try { p.b.respond(0, [field(":status", "200")], true)?; false } catch { e => e == Refused.NoStream }
+    assert early
+    let wrong: [Vec<Field>; 3] = [[field(":method", "GET")], [field(":status", "200")], [field(":method", "CONNECT"), field(":authority", "a"), field("Upper", "1")]]
+    for bad in wrong {
+        let refused = try { let _ = p.a.request(bad, true)?; false } catch { e => e == Refused.Malformed }
+        assert refused
+    }
+    let id = p.a.request(get_fields("/"), true)?
+    let over = try { p.a.send(id, [1u8], false)?; false } catch { e => e == Refused.NoStream }
+    assert over
+    p.run()
+    let body_first = try { p.b.send(id, [1u8], false)?; false } catch { e => e == Refused.Malformed }
+    assert body_first
+    p.b.shutdown()
+    p.run()
+    let late = try { let _ = p.a.request(get_fields("/"), true)?; false } catch { e => e == Refused.Closing }
+    assert late
+}
+
+test "GOAWAY refuses what the server has not seen, and lets the rest finish" {
+    let p = new_pair(false)
+    let first = p.a.request(get_fields("/1"), true)?
+    p.run()
+    p.b.shutdown()
+    let second = p.a.request(get_fields("/2"), true)?
+    p.run()
+    assert story(mut p.seen_a) == "settings, goaway 4, reset 4 ${REQUEST_REJECTED}, " && second == 4
+    p.b.respond(first, [field(":status", "204")], true)?
+    p.run()
+    assert story(mut p.seen_a) == "response 0 :status=204;, end 0, " && p.a.active() == 0 && p.b.active() == 0
+}
+
+/// What a fresh connection does with bytes on a stream: the code it closes with, or 0.
+priv fn verdict(server: bool, wt: bool, stream: u64, raw: str, fin: bool) -> u64 {
+    let c = Conn.new(Config { server, webtransport: wt })
+    // The peer's control stream with empty settings, unless that is the one in question.
+    let control: u64 = if server { 2 } else { 3 }
+    if stream != control { c.receive(control, unhex("000400").view_of(), false) }
+    if !server && stream == 0 { let _ = c.request(get_fields("/"), true) ?? 9 }
+    c.receive(stream, unhex(raw).view_of(), fin)
+    // The same, a byte at a time.
+    let d = Conn.new(Config { server, webtransport: wt })
+    if stream != control { d.receive(control, unhex("000400").view_of(), false) }
+    if !server && stream == 0 { let _ = d.request(get_fields("/"), true) ?? 9 }
+    let b = unhex(raw)
+    for i in 0..b.len() { d.receive(stream, b.view_of()[i..i + 1], fin && i + 1 == b.len()) }
+    if b.is_empty() { d.receive(stream, [], fin) }
+    let (x, y) = (closed_with(mut c), closed_with(mut d))
+    assert x == y
+    x
+}
+
+priv fn closed_with(mut c: Conn) -> u64 {
+    let code: u64 = 0
+    while c.next_event() is .Some(e) { if e is .Closed { code: x, .. } { code = x } }
+    assert c.is_over() == (code != 0)
+    code
+}
+
+test "errors that end the connection" {
+    // Control stream: 2 to a server, 3 to a client.
+    assert verdict(true, false, 2, "000400", false) == 0
+    assert verdict(true, false, 2, "00070100", false) == MISSING_SETTINGS
+    assert verdict(true, false, 2, "0004000400", false) == FRAME_UNEXPECTED
+    assert verdict(true, false, 2, "0004000000", false) == FRAME_UNEXPECTED
+    assert verdict(true, false, 2, "0004000100", false) == FRAME_UNEXPECTED
+    assert verdict(true, false, 2, "0004000600", false) == FRAME_UNEXPECTED
+    assert verdict(true, false, 2, "00040021036162632100400000", false) == FRAME_UNEXPECTED
+    assert verdict(true, false, 2, "0004002103616263", false) == 0
+    assert verdict(true, false, 2, "000400", true) == CLOSED_CRITICAL_STREAM
+    assert verdict(true, false, 2, "0004020200", false) == SETTINGS_ERROR
+    assert verdict(true, false, 2, "00040401000100", false) == SETTINGS_ERROR
+    assert verdict(true, false, 2, "0004020802", false) == SETTINGS_ERROR
+    assert verdict(true, false, 2, "00040101", false) == FRAME_ERROR
+    assert verdict(true, false, 2, "00040007020000", false) == FRAME_ERROR
+    assert verdict(true, false, 2, "0004000700", false) == FRAME_ERROR
+    assert verdict(true, false, 2, "0004000d01050d0104", false) == ID_ERROR
+    assert verdict(true, false, 2, "000400030100", false) == ID_ERROR
+    assert verdict(false, false, 3, "0004000d0105", false) == FRAME_UNEXPECTED
+    assert verdict(false, false, 3, "000400070101", false) == ID_ERROR
+    assert verdict(false, false, 3, "000400070104070108", false) == ID_ERROR
+    assert verdict(false, false, 3, "000400070108070104", false) == 0
+    // Other streams.
+    assert verdict(true, false, 6, "00", false) == STREAM_CREATION_ERROR
+    assert verdict(true, false, 6, "0100", false) == STREAM_CREATION_ERROR
+    assert verdict(false, false, 7, "0100", false) == ID_ERROR
+    assert verdict(true, false, 6, "21616263", false) == 0
+    assert verdict(true, false, 6, "", true) == 0
+    assert verdict(true, false, 6, "023f", true) == CLOSED_CRITICAL_STREAM
+    assert verdict(true, false, 6, "02ffffffffffffffffffffff", false) == QPACK_ENCODER_STREAM_ERROR
+    assert verdict(true, false, 6, "0380", false) == QPACK_DECODER_STREAM_ERROR
+    assert verdict(false, false, 1, "0100", false) == STREAM_CREATION_ERROR
+    assert verdict(false, true, 1, "404103", false) == ID_ERROR
+    // Request streams.
+    assert verdict(true, false, 0, "0000", false) == FRAME_UNEXPECTED
+    assert verdict(true, false, 0, "0400", false) == FRAME_UNEXPECTED
+    assert verdict(true, false, 0, "0500", false) == FRAME_UNEXPECTED
+    assert verdict(false, false, 0, "0500", false) == ID_ERROR
+    assert verdict(true, false, 0, "0200", false) == FRAME_UNEXPECTED
+    assert verdict(true, false, 0, "0105", true) == FRAME_ERROR
+    assert verdict(true, false, 0, "010200ff", false) == QPACK_DECOMPRESSION_FAILED
+    assert verdict(true, false, 0, "2100", true) == 0
+}
+
+test "errors that end the stream" {
+    for (raw, fin, code) in [
+        ("", true, REQUEST_INCOMPLETE),
+        // No :path.
+        ("01040000d1d7", false, MESSAGE_ERROR),
+        // :method GET, :scheme https, :authority a, :path /, content-length 0, one byte of body.
+        ("01090000d1d7500161c1c4000178", false, MESSAGE_ERROR),
+        // The same with a value of `te` that is not allowed.
+        ("010d0000d1d7500161c12274650131", false, MESSAGE_ERROR),
+    ] {
+        let c = Conn.new(Config { server: true })
+        c.receive(0, unhex(raw).view_of(), fin)
+        let got: u64 = 0
+        while c.next_event() is .Some(e) { if e is .Reset { code: x, .. } { got = x } }
+        assert got == code && !c.is_over()
+        // A stream that was given up is forgotten at once.
+        assert code == 0 || c.active() == 0
+    }
+}
+
+/// Whether a server takes the request `text`: `name=value` joined by "|".
+priv fn takes(text: str) -> bool {
+    let fields: Vec<Field> = []
+    for part in text.split("|") {
+        let pair = part.split("=")
+        fields.push(field(pair[0], pair[1]))
+    }
+    try { let _ = check_request(fields)?; true } catch { Malformed {} => false }
+}
+
+test "messages: what is well formed" {
+    let full = ":method=GET|:scheme=https|:authority=a|:path=/"
+    for good in ["", "|x-a=1", "|te=trailers", "|host=a", "|content-length=5", "|content-length=5|content-length=5", "|x-empty=", "|cookie=a b"] { assert takes("${full}${good}") }
+    for bad in ["|X-a=1", "|te=gzip", "|host=b", "|connection=close", "|transfer-encoding=chunked", "|content-length=5|content-length=6", "|content-length=-1", "|:path=/", "|x-a=1|:method=GET", "|:status=200", "|:new=1", "|x-a= 1", "|x-a=1\n", "|x a=1", "|=1", "|:protocol=x"] {
+        assert !takes("${full}${bad}")
+    }
+    assert takes(":method=OPTIONS|:scheme=https|:authority=a|:path=*") && !takes(":method=GET|:scheme=https|:authority=a|:path=*")
+    assert takes(":method=GET|:scheme=https|:path=/|host=a") && !takes(":method=GET|:scheme=https|:path=/")
+    assert takes(":method=CONNECT|:authority=a:443") && !takes(":method=CONNECT|:authority=a|:path=/")
+    assert takes(":method=CONNECT|:protocol=x|:scheme=https|:authority=a|:path=/")
+}
+
+test "WebTransport: sessions, streams, datagrams and the end" {
+    let p = new_pair(true)
+    p.run()
+    let s = p.a.connect_session("a", "/wt", [])?
+    p.run()
+    assert p.b.wants_session(s)
+    // A stream that comes before the session is accepted waits for it.
+    let early = std.bytes.Bytes.new()
+    early.push_bytes(unhex("40540068656c6c6f").view_of())
+    p.b.receive(14, early.view_of(), true)
+    p.seen_b.clear()
+    p.b.accept_session(s, [])?
+    p.run()
+    assert story(mut p.seen_b) == "session 0, stream 0 14 false, body 5, end 14, "
+    let up = p.a.open_stream(s, true)?
+    p.a.send(up, [1u8; 100], true)?
+    let down = p.b.open_stream(s, false)?
+    p.b.send(down, [1u8; 50], false)?
+    p.a.send_datagram(s, [9u8; 3])?
+    p.run()
+    assert story(mut p.seen_b) == "stream 0 4 true, body 100, end 4, datagram 0 3, "
+    p.b.cancel(down, 30)
+    p.a.close_session(s, 7, "bye")?
+    p.run()
+    assert story(mut p.seen_b) == "ended 0 7 bye, "
+    assert p.a.streams.len() <= 3 && p.b.streams.len() <= 3
+    // Another session fits now.
+    let _ = p.a.connect_session("a", "/wt", [])?
+    p.run()
+    assert story(mut p.seen_b).contains("request 8")
+}
+
+test "a session's close message counts even when STOP_SENDING overtakes it" {
+    let p = new_pair(true)
+    p.run()
+    let s = p.a.connect_session("a", "/wt", [])?
+    p.run()
+    p.b.accept_session(s, [])?
+    p.run()
+    let _ = story(mut p.seen_b)
+    p.b.receive_stop(s, WT_SESSION_GONE)
+    p.a.close_session(s, 7, "bye")?
+    p.run()
+    assert story(mut p.seen_b) == "ended 0 7 bye, " && p.b.active() == 0
+}
+
+test "the end of the transport ends the session and the connection" {
+    let p = new_pair(true)
+    p.run()
+    let s = p.a.connect_session("a", "/wt", [])?
+    p.run()
+    p.b.accept_session(s, [])?
+    p.run()
+    let _ = story(mut p.seen_b)
+    p.b.receive_room(s)
+    p.b.receive_close(256, "")
+    p.b.receive_close(256, "")
+    p.run()
+    assert story(mut p.seen_b) == "writable 0, ended 0 0 the connection was closed, closed 256, " && p.b.is_over()
+}
+
+test "WebTransport codes map around the reserved ones" {
+    for n in [0u64, 1, 29, 30, 31, 1000, 4294967295] {
+        assert wt_code(wt_wire(n)) == n && (wt_wire(n) - 0x21) % 31 != 0
+    }
+    assert wt_wire(0) == WT_FIRST && wt_wire(4294967295) == WT_LAST && wt_code(5) == 5
+}
+
+test "a session with a capsule that is too long ends" {
+    let p = new_pair(true)
+    p.run()
+    let s = p.a.connect_session("a", "/wt", [])?
+    p.run()
+    p.b.accept_session(s, [])?
+    p.run()
+    let _ = story(mut p.seen_b)
+    // DATA with the head of CLOSE_WEBTRANSPORT_SESSION that promises 2000 bytes.
+    p.b.receive(s, unhex("0004684347d0").view_of(), false)
+    p.run()
+    assert story(mut p.seen_b) == "ended 0 0 a malformed capsule, " && !p.b.is_over()
+}
+
+test "damaged streams never stop the program, and credit is never more than what came" {
+    let seed: u64 = 7
+    let good = unhex("01090000d1d7500161c1c4010021036162630005010203040501040000d1d7")
+    for round in 0..4000u64 {
+        let c = Conn.new(Config { server: true, webtransport: round % 2 == 0 })
+        c.receive(2, unhex("000409014064071008013301").view_of(), false)
+        let came: u64 = 12
+        for stream in [0u64, 4, 6, 10, 14] {
+            let b = std.bytes.Bytes.new()
+            if stream == 6 { b.push_bytes(unhex("023f45c00161c10162").view_of()) } else if stream == 10 { b.push_bytes(unhex("0301").view_of()) } else if stream == 14 { b.push_bytes(unhex("40540061").view_of()) } else { b.push_bytes(good.view_of()) }
+            for _k in 0..2u64 {
+                seed = next_seed(seed)
+                b.set(seed % b.len(), (seed >> 20 & 255).to_u8())
+            }
+            let cut = seed >> 32 & 15 + 1
+            let at: u64 = 0
+            while at < b.len() {
+                let n = std.num.min(cut + 1, b.len() - at)
+                c.receive(stream, b.view_of()[at..at + n], at + n == b.len() && round % 3 == 0)
+                at += n
+            }
+            came += b.len()
+            if seed >> 40 & 7 == 0 { c.receive_reset(stream, seed >> 50) }
+            if seed >> 43 & 7 == 0 { c.receive_stop(stream, seed >> 50) }
+            c.receive_datagram(b.view_of()[0..seed % b.len()])
+        }
+        let used: u64 = 0
+        while c.next_event() is .Some(_) { }
+        while c.next_action() is .Some(a) { if a is .Credit { bytes, .. } { used += bytes } }
+        assert used <= came
+    }
+}
+
+test "requests that are reset before their fields are whole leave nothing behind" {
+    let c = Conn.new(Config { server: true })
+    c.receive(2, unhex("000400").view_of(), false)
+    for k in 0..300u64 {
+        // Half of a HEADERS frame, or a whole one that waits for the table.
+        c.receive(k * 4, unhex(if k % 2 == 0 { "010a0000d1" } else { "0103020080" }).view_of(), false)
+        c.receive_reset(k * 4, REQUEST_CANCELLED)
+    }
+    assert c.active() == 0 && !c.is_over()
+    while c.next_event() is .Some(e) { assert e is .Settings { .. } }
+    let resets: u64 = 0
+    while c.next_action() is .Some(a) { if a is .Reset { .. } { resets += 1 } }
+    assert resets == 300
+}
+
+test "a WebTransport stream may overtake its session and other requests" {
+    let c = Conn.new(Config { server: true, webtransport: true })
+    c.receive(2, unhex("000409014064071008013301").view_of(), false)
+    c.receive(8, unhex("01").view_of(), false)
+    c.receive(14, unhex("40540068656c6c6f").view_of(), true)
+    c.receive(18, unhex("40540468656c6c6f").view_of(), true)
+    assert c.streams.len() == 4
+    // Request 4 is no session, and what waits for it goes.
+    c.receive(4, unhex("01080000d1d7500161c1").view_of(), true)
+    assert c.streams.len() == 4 && c.index.lookup(18) is .None
+    // Request 0 ends before it begins.
+    c.receive_reset(0, REQUEST_CANCELLED)
+    assert c.streams.len() == 3 && c.index.lookup(14) is .None
+    // Both are known to be gone now.
+    c.receive(22, unhex("40540068656c6c6f").view_of(), true)
+    // One that names itself waits for nothing.
+    c.receive(12, unhex("40410c00").view_of(), false)
+    assert c.index.lookup(12) is .None
+    assert c.index.lookup(22) is .None && c.missing.is_empty() && !c.is_over()
+}
+
+test "everything that is thrown away gives its credit back" {
+    let c = Conn.new(Config { server: true })
+    c.receive(2, unhex("000400").view_of(), false)
+    while c.next_action() is .Some(_) { }
+    c.receive(0, unhex("010a0000d1").view_of(), false)
+    c.receive_reset(0, REQUEST_CANCELLED)
+    c.receive(4, unhex("01080000d1d7500161c1").view_of(), true)
+    // Late bytes, and bytes of a stream of ours that is forgotten.
+    c.receive(4, [1u8; 5], false)
+    c.receive(1, [1u8; 7], false)
+    let used: u64 = 0
+    while c.next_action() is .Some(a) { if a is .Credit { bytes, .. } { used += bytes } }
+    assert used == 5 + 10 + 5 + 7
+}
+
+test "the peer may not stop our critical streams" {
+    for server in [true, false] {
+        for k in 0..3u64 {
+            let c = Conn.new(Config { server })
+            c.receive_stop((if server { 3u64 } else { 2u64 }) + k * 4, 0)
+            assert closed_with(mut c) == CLOSED_CRITICAL_STREAM
+        }
+    }
+}
+
+test "a message can be cancelled after its end was given" {
+    let p = new_pair(false)
+    let id = p.a.request(get_fields("/"), true)?
+    while p.a.next_action() is .Some(_) { }
+    p.a.cancel(id, REQUEST_CANCELLED)
+    let resets: u64 = 0
+    while p.a.next_action() is .Some(a) { if a is .Reset { .. } { resets += 1 } }
+    assert resets == 1 && p.a.active() == 0
+}
+
+/// Numbers at which arithmetic goes wrong.
+priv const EDGES: [u64; 14] = [0, 1, 2, 3, 4, 63, 64, 99, 16383, 16384, 65600, 1073741823, 4611686018427387900, 4611686018427387903]
+
+priv fn pick(mut seed: u64, below: u64) -> u64 {
+    seed = next_seed(seed)
+    (seed >> 20) % below
+}
+
+test "frames, settings, capsules and QPACK instructions with extreme numbers" {
+    let seed: u64 = 99
+    let types: [u64; 14] = [0, 1, 3, 4, 5, 7, 13, 65, 84, 10307, 30894, 2, 33, 51]
+    let codes: Vec<u64> = []
+    for round in 0..6000u64 {
+        let server = round % 2 == 0
+        let wt = round % 4 < 2
+        let c = Conn.new(Config { server, webtransport: wt })
+        let control: u64 = if server { 2 } else { 3 }
+        c.receive(control, unhex("00040708013301014052").view_of(), false)
+        if !server { let _ = c.request(get_fields("/"), false) ?? 0 }
+        for stream in [0u64, control, control + 4, control + 8, control + 12, 4, 5] {
+            let b = std.bytes.Bytes.new()
+            if stream == 0 && server { b.push_bytes(unhex("01080000d1d7500161c1").view_of()) }
+            if stream == 0 && !server { b.push_bytes(unhex("01030000d9").view_of()) }
+            if stream == control + 4 { b.push_byte(2) }
+            if stream == control + 8 { b.push_byte(3) }
+            if stream == control + 12 { b.push_byte(84); push_varint(mut b, EDGES[pick(mut seed, 14)]) }
+            if stream == control + 4 || stream == control + 8 {
+                for _ in 0..6u64 {
+                    let bits = 3 + pick(mut seed, 5)
+                    push_int(mut b, (pick(mut seed, 256) & (255 - ((1u64 << bits) - 1))).to_u8(), bits.to_u8(), EDGES[pick(mut seed, 14)])
+                }
+            } else {
+                for _ in 0..4u64 {
+                    let ty = types[pick(mut seed, 14)]
+                    push_varint(mut b, ty)
+                    let body = std.bytes.Bytes.new()
+                    for _ in 0..pick(mut seed, 4) { push_varint(mut body, EDGES[pick(mut seed, 14)]) }
+                    if pick(mut seed, 3) == 0 { push_int(mut body, (pick(mut seed, 4) * 64).to_u8(), 6, EDGES[pick(mut seed, 14)]) }
+                    push_varint(mut b, if pick(mut seed, 3) == 0 { EDGES[pick(mut seed, 14)] } else { body.len() })
+                    b.push_bytes(body.view_of())
+                }
+            }
+            c.receive(stream, b.view_of(), pick(mut seed, 3) == 0)
+            if pick(mut seed, 4) == 0 { c.receive_reset(stream, EDGES[pick(mut seed, 14)]) }
+            if pick(mut seed, 4) == 0 { c.receive_stop(stream, EDGES[pick(mut seed, 14)]) }
+            let gram = std.bytes.Bytes.new()
+            push_varint(mut gram, EDGES[pick(mut seed, 14)])
+            if pick(mut seed, 8) == 0 { c.receive_datagram(gram.view_of()) }
+            while c.next_event() is .Some(e) {
+                match e {
+                    .Reset { stream: s, code } | .Stopped { stream: s, code } => c.cancel(s, code)
+                    .Headers { stream: s, .. } => if c.wants_session(s) { c.accept_session(s, []) ?? () }
+                    .Closed { code, .. } => { let known = for x in codes { if x == code { break true } } else { false }; if !known { codes.push(code) } }
+                    _ => ()
+                }
+            }
+            while c.next_action() is .Some(a) { if a is .Reset { code, .. } { assert code <= VARINT_MAX } }
+        }
+    }
+    // The rounds went different ways.
+    assert codes.len() >= 8
+}
+
+test "a table with bytes that are not UTF-8 is counted as the sender counts it" {
+    // Room for two entries of 32 + 1 + 2 bytes. Each value becomes 4 bytes here.
+    let d = QpackDecoder.new(70)
+    d.feed(unhex("3f27416102ffff416202fefe").view_of())?
+    assert d.t.size == 70 && d.t.list.len() == 2
+    assert shown(d.section(0, unhex("030080").view_of(), 4096)? ?? []) == "b=\u{fe}\u{fe};"
+}
+
+@overflow(wrap)
+priv fn next_seed(s: u64) -> u64 { let x = s * 6364136223846793005 + 1442695040888963407; x ^ (x >> 29) }

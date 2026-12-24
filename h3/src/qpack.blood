@@ -1,0 +1,527 @@
+/// QPACK (RFC 9204): header fields as references to a static table and to one that both sides build up.
+///
+/// The encoder keeps to the static table until the peer's settings allow more. It never lets a stream block unless the
+/// peer agreed to that, and it leaves names whose values rarely repeat, and secrets, out of the table.
+namespace h3
+
+pub struct Field {
+    pub name: str
+    /// Bytes that are not UTF-8 are read as Latin-1.
+    pub value: str
+    /// Must not enter a compression table on any hop.
+    pub secret: bool = false
+}
+
+pub fn field(name: str, value: str) -> Field { Field { name: name.clone(), value: value.clone() } }
+
+/// The value of the first field with this lowercase name.
+pub fn find_field(fields: Vec<Field>, name: str) -> Option<str> {
+    for f in fields { if f.name == name { break .Some(f.value.clone()) } } else { .None }
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum QpackError {
+    /// The bytes are not QPACK, or refer to an entry that does not exist.
+    Broken
+    /// The section is larger than allowed.
+    TooLarge
+}
+
+/// Why a parser stopped: more bytes are needed, a text is over the limit, or no bytes will help.
+@derive(Copy)
+priv enum Halt { Short, Large, Bad }
+
+priv const ENTRY_COST: u64 = 32
+/// Sections sent and not yet acknowledged; past this the encoder uses the static table only.
+priv const SECTIONS_MAX: u64 = 256
+
+// ---- integers and strings ----
+
+priv fn push_int(mut out: std.bytes.Bytes, flags: u8, bits: u8, v: u64) {
+    let top: u64 = (1u64 << bits.to_u64()) - 1
+    if v < top { out.push_byte(flags | v.to_u8()); return }
+    out.push_byte(flags | top.to_u8())
+    let rest = v - top
+    while rest >= 128 {
+        out.push_byte((rest % 128 + 128).to_u8())
+        rest /= 128
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn read_int(b: [u8], mut at: u64, bits: u8) -> u64 fails { Halt } {
+    if at >= b.len { fail Halt.Short }
+    let top: u64 = (1u64 << bits.to_u64()) - 1
+    let v = b[at].to_u64() & top
+    at += 1
+    if v < top { return v }
+    let shift: u64 = 0
+    loop {
+        if at >= b.len { fail Halt.Short }
+        let x = b[at].to_u64()
+        at += 1
+        if shift > 56 || (x & 127) > (VARINT_MAX >> shift) { fail Halt.Bad }
+        v += (x & 127) << shift
+        if v > VARINT_MAX { fail Halt.Bad }
+        if x < 128 { return v }
+        shift += 7
+    }
+}
+
+/// The Huffman flag is the bit above the length.
+priv fn push_text(mut out: std.bytes.Bytes, flags: u8, bits: u8, s: str) {
+    let n = huffman_len(s)
+    if n < s.len {
+        push_int(mut out, flags | (1u8 << bits), bits, n)
+        huffman_encode(s, mut out)
+    } else {
+        push_int(mut out, flags, bits, s.len)
+        out.push_str(s)
+    }
+}
+
+/// `max` bounds the decoded text.
+priv fn read_text(b: [u8], mut at: u64, bits: u8, max: u64) -> str fails { Halt } {
+    let (text, _) = read_sized(b, mut at, bits, max)?
+    text
+}
+
+/// The text, and its size before bytes that are not UTF-8 grew: both sides have to count the table alike.
+priv fn read_sized(b: [u8], mut at: u64, bits: u8, max: u64) -> (str, u64) fails { Halt } {
+    if at >= b.len { fail Halt.Short }
+    let packed = b[at] & (1u8 << bits) != 0
+    let n = read_int(b, mut at, bits)?
+    // No code is longer than 30 bits.
+    if n > (if packed { max * 4 } else { max }) { fail Halt.Large }
+    if b.len - at < n { fail Halt.Short }
+    let raw = b[at..at + n]
+    at += n
+    if !packed { return (text_of(raw), n) }
+    let out = std.bytes.Bytes.with_capacity(n * 8 / 5 + 1)
+    if !huffman_decode(raw, mut out) { fail Halt.Bad }
+    if out.len() > max { fail Halt.Large }
+    (text_of(out.view_of()), out.len())
+}
+
+priv fn text_of(raw: [u8]) -> str {
+    let ascii = for x in raw { if x >= 128 { break false } } else { true }
+    let b = std.bytes.Bytes.with_capacity(raw.len)
+    b.push_bytes(raw)
+    if ascii { return b.into_str_lossy() }
+    if (try b.to_str()) is .Ok(s) { return s }
+    b.clear()
+    for x in raw { let _ = b.push_scalar(x.to_u32()) }
+    b.into_str_lossy()
+}
+
+// ---- the dynamic table ----
+
+/// The sizes are those on the wire.
+priv struct Entry { priv name: str, priv value: str, priv name_size: u64, priv value_size: u64, priv refs: u64 = 0 }
+
+/// Entries by absolute index: `list[gone]` is the oldest one present, and `inserted` counts all that ever were.
+priv struct Table { priv list: Vec<Entry> = [], priv gone: u64 = 0, priv inserted: u64 = 0, priv size: u64 = 0, priv room: u64 = 0, priv max: u64 = 0 }
+
+priv fn Table.oldest(t: Table) -> u64 { t.inserted - (t.list.len() - t.gone) }
+
+priv fn Table.has(t: Table, abs: u64) -> bool { abs < t.inserted && abs >= t.oldest() }
+
+priv fn Table.at(t: Table, abs: u64) -> u64 { abs - t.oldest() + t.gone }
+
+priv fn Table.evict(mut t: Table) {
+    let e = t.list[t.gone]
+    t.size -= e.name_size + e.value_size + ENTRY_COST
+    t.list[t.gone] = Entry { name: "", value: "", name_size: 0, value_size: 0 }
+    t.gone += 1
+    if t.gone >= 64 && t.gone * 2 > t.list.len() {
+        let rest: Vec<Entry> = []
+        for i in t.gone..t.list.len() { rest.push(t.list[i].clone()) }
+        t.list = rest
+        t.gone = 0
+    }
+}
+
+priv fn entry_size(name: str, value: str) -> u64 { name.len + value.len + ENTRY_COST }
+
+priv fn Table.add(mut t: Table, move e: Entry) {
+    t.size += e.name_size + e.value_size + ENTRY_COST
+    t.inserted += 1
+    t.list.push(e)
+}
+
+// ---- decoder ----
+
+pub struct QpackDecoder {
+    priv t: Table
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Insertions the encoder knows we have.
+    priv told: u64 = 0
+    priv need: u64 = 0
+}
+
+/// `max_table` is what our settings offer.
+pub fn QpackDecoder.new(max_table: u64) -> QpackDecoder { QpackDecoder { t: Table { max: max_table } } }
+
+/// Takes bytes of the peer's encoder stream.
+pub fn QpackDecoder.feed(mut d: QpackDecoder, bytes: [u8]) fails { QpackError } {
+    d.buf.push_bytes(bytes)
+    let buf = std.mem.replace<std.bytes.Bytes>(mut d.buf, std.bytes.Bytes.new())
+    let at: u64 = 0
+    loop {
+        let next = at
+        try { d.instruction(buf.view_of(), mut next)? } catch {
+            Halt.Short => break
+            Halt.Large | Halt.Bad => fail QpackError.Broken
+        }
+        at = next
+    }
+    buf.consume(at)
+    d.buf = buf
+}
+
+priv fn QpackDecoder.instruction(mut d: QpackDecoder, b: [u8], mut at: u64) fails { Halt } {
+    if at >= b.len { fail Halt.Short }
+    let x = b[at]
+    if x & 0xe0 == 0x20 {
+        let room = read_int(b, mut at, 5)?
+        if room > d.t.max { fail Halt.Bad }
+        d.t.room = room
+        while d.t.size > room { d.t.evict() }
+        return
+    }
+    let (name, name_size) = if x & 0x80 != 0 {
+        let i = read_int(b, mut at, 6)?
+        if x & 0x40 != 0 {
+            if i >= 99 { fail Halt.Bad }
+            (STATIC_NAME[i].clone(), STATIC_NAME[i].len)
+        } else {
+            let k = d.relative(i)?
+            (d.t.list[k].name.clone(), d.t.list[k].name_size)
+        }
+    } else if x & 0x40 != 0 {
+        read_sized(b, mut at, 5, d.t.room)?
+    } else {
+        let i = d.relative(read_int(b, mut at, 5)?)?
+        d.insert(Entry { refs: 0, ..d.t.list[i].clone() })?
+        return
+    }
+    let (value, value_size) = read_sized(b, mut at, 7, d.t.room)?
+    d.insert(Entry { name, value, name_size, value_size })?
+}
+
+/// The place in the list of the entry `i` insertions back.
+priv fn QpackDecoder.relative(d: QpackDecoder, i: u64) -> u64 fails { Halt } {
+    if i >= d.t.list.len() - d.t.gone { fail Halt.Bad }
+    d.t.list.len() - 1 - i
+}
+
+priv fn QpackDecoder.insert(mut d: QpackDecoder, move e: Entry) fails { Halt } {
+    let n = e.name_size + e.value_size + ENTRY_COST
+    if n > d.t.room { fail Halt.Bad }
+    while d.t.size + n > d.t.room { d.t.evict() }
+    d.t.add(e)
+}
+
+/// Decodes a field section. Nothing means that it refers to entries still to come: try again when [[QpackDecoder.ready]]
+/// says so. `max` bounds names, values and 32 bytes for each field.
+pub fn QpackDecoder.section(mut d: QpackDecoder, stream: u64, b: [u8], max: u64) -> Option<Vec<Field>> fails { QpackError } {
+    let at: u64 = 0
+    let (required, base) = try { d.prefix(b, mut at)? } catch { Halt.Short | Halt.Large | Halt.Bad => fail QpackError.Broken }
+    d.need = required
+    if required > d.t.inserted { return .None }
+    let out: Vec<Field> = []
+    let left = max
+    while at < b.len {
+        let f = try { d.line(b, mut at, base, required, left)? } catch {
+            Halt.Large => fail QpackError.TooLarge
+            Halt.Short | Halt.Bad => fail QpackError.Broken
+        }
+        let n = entry_size(f.name, f.value)
+        if n > left { fail QpackError.TooLarge }
+        left -= n
+        out.push(f)
+    }
+    if required > 0 {
+        push_int(mut d.out, 0x80, 7, stream)
+        if required > d.told { d.told = required }
+    }
+    .Some(out)
+}
+
+/// Whether the section that last came back empty can be decoded now.
+pub fn QpackDecoder.ready(d: QpackDecoder, need: u64) -> bool { d.t.inserted >= need }
+
+/// The Required Insert Count of the last section.
+pub fn QpackDecoder.needed(d: QpackDecoder) -> u64 { d.need }
+
+/// The required insert count and the base (RFC 9204, 4.5.1).
+priv fn QpackDecoder.prefix(d: QpackDecoder, b: [u8], mut at: u64) -> (u64, u64) fails { Halt } {
+    let coded = read_int(b, mut at, 8)?
+    let required: u64 = 0
+    if coded > 0 {
+        let entries = d.t.max / ENTRY_COST
+        if coded > 2 * entries { fail Halt.Bad }
+        let top = d.t.inserted + entries
+        required = top / (2 * entries) * (2 * entries) + coded - 1
+        if required > top {
+            if required <= 2 * entries { fail Halt.Bad }
+            required -= 2 * entries
+        }
+        if required == 0 { fail Halt.Bad }
+    }
+    if at >= b.len { fail Halt.Short }
+    let negative = b[at] & 0x80 != 0
+    let delta = read_int(b, mut at, 7)?
+    if !negative { return (required, required + delta) }
+    if delta >= required { fail Halt.Bad }
+    (required, required - delta - 1)
+}
+
+priv fn QpackDecoder.line(d: QpackDecoder, b: [u8], mut at: u64, base: u64, required: u64, max: u64) -> Field fails { Halt } {
+    let x = b[at]
+    if x & 0x80 != 0 {
+        let i = read_int(b, mut at, 6)?
+        if x & 0x40 != 0 {
+            if i >= 99 { fail Halt.Bad }
+            return Field { name: STATIC_NAME[i].clone(), value: STATIC_VALUE[i].clone() }
+        }
+        return d.known(d.before(base, i)?, required)?
+    }
+    if x & 0x40 != 0 {
+        let i = read_int(b, mut at, 4)?
+        let name = if x & 0x10 != 0 {
+            if i >= 99 { fail Halt.Bad }
+            STATIC_NAME[i].clone()
+        } else { d.known(d.before(base, i)?, required)?.name.clone() }
+        return Field { name, value: read_text(b, mut at, 7, max)?, secret: x & 0x20 != 0 }
+    }
+    if x & 0x20 != 0 {
+        let name = read_text(b, mut at, 3, max)?
+        return Field { name, value: read_text(b, mut at, 7, max)?, secret: x & 0x10 != 0 }
+    }
+    if x & 0x10 != 0 {
+        let i = read_int(b, mut at, 4)?
+        return d.known(base + i, required)?
+    }
+    let i = read_int(b, mut at, 3)?
+    let name = d.known(base + i, required)?.name.clone()
+    Field { name, value: read_text(b, mut at, 7, max)?, secret: x & 0x08 != 0 }
+}
+
+priv fn QpackDecoder.before(d: QpackDecoder, base: u64, i: u64) -> u64 fails { Halt } {
+    if i >= base { fail Halt.Bad }
+    base - 1 - i
+}
+
+/// The entry with this absolute index, which the section's prefix must have announced.
+priv fn QpackDecoder.known(d: QpackDecoder, abs: u64, required: u64) -> Field fails { Halt } {
+    if abs >= required || !d.t.has(abs) { fail Halt.Bad }
+    let i = d.t.at(abs)
+    Field { name: d.t.list[i].name.clone(), value: d.t.list[i].value.clone() }
+}
+
+/// The stream ended before its sections were decoded.
+pub fn QpackDecoder.cancel(mut d: QpackDecoder, stream: u64) { if d.t.max > 0 { push_int(mut d.out, 0x40, 6, stream) } }
+
+/// Bytes for our decoder stream.
+pub fn QpackDecoder.take(mut d: QpackDecoder) -> Vec<u8> {
+    if d.t.inserted > d.told {
+        push_int(mut d.out, 0x00, 6, d.t.inserted - d.told)
+        d.told = d.t.inserted
+    }
+    if d.out.is_empty() { return [] }
+    std.mem.replace<std.bytes.Bytes>(mut d.out, std.bytes.Bytes.new()).into_vec()
+}
+
+// ---- encoder ----
+
+/// A section that may still refer to the table on the peer's side.
+priv struct Sent { priv stream: u64, priv required: u64, priv refs: Vec<u64> }
+
+pub struct QpackEncoder {
+    priv t: Table = Table {}
+    priv blocked: u64 = 0
+    /// Insertions the decoder is known to have.
+    priv known: u64 = 0
+    priv sent: Vec<Sent> = []
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn QpackEncoder.new() -> QpackEncoder { QpackEncoder {} }
+
+/// The peer's settings have come. `own` is the largest table to use. Call it once.
+pub fn QpackEncoder.configure(mut e: QpackEncoder, max_table: u64, blocked: u64, own: u64) {
+    e.t.max = max_table
+    e.t.room = std.num.min(max_table, own)
+    e.blocked = blocked
+    if e.t.room > 0 { push_int(mut e.out, 0x20, 5, e.t.room) }
+}
+
+/// How one field will be written; dynamic entries by absolute index.
+@derive(Copy)
+priv enum Line { Static { i: u64 }, Dynamic { abs: u64 }, Named { i: u64 }, NamedDynamic { abs: u64 }, Literal }
+
+/// Appends the field section for `stream`. Send [[QpackEncoder.take]] on the encoder stream as well, best before it.
+pub fn QpackEncoder.encode(mut e: QpackEncoder, stream: u64, fields: Vec<Field>, mut out: std.bytes.Bytes) {
+    let lines: Vec<Line> = Vec.with_capacity(fields.len())
+    let refs: Vec<u64> = []
+    let required: u64 = 0
+    let table = e.t.room > 0 && e.sent.len() < SECTIONS_MAX
+    let may_wait = table && e.may_wait(stream)
+    for f in fields {
+        let i = static_find(f.name, f.value)
+        let line: Line = if i < 99 {
+            .Static { i }
+        } else if table && !f.secret {
+            e.choose(f, i, may_wait)
+        } else if i < 198 { .Named { i: i - 99 } } else { .Literal }
+        let abs: Option<u64> = match line { .Dynamic { abs } | .NamedDynamic { abs } => .Some(abs), _ => .None }
+        if abs is .Some(a) {
+            let at = e.t.at(a)
+            e.t.list[at].refs += 1
+            refs.push(a)
+            if a + 1 > required { required = a + 1 }
+        }
+        lines.push(line)
+    }
+    let base = required
+    if required == 0 { out.push_byte(0) } else { push_int(mut out, 0, 8, required % (2 * (e.t.max / ENTRY_COST)) + 1) }
+    out.push_byte(0)
+    for k in 0..fields.len() {
+        let f = fields[k]
+        let never: u8 = if f.secret { 1 } else { 0 }
+        match lines[k] {
+            .Static { i } => push_int(mut out, 0xc0, 6, i)
+            .Dynamic { abs } => push_int(mut out, 0x80, 6, base - 1 - abs)
+            .Named { i } => { push_int(mut out, 0x50 | (never << 5), 4, i); push_text(mut out, 0, 7, f.value) }
+            .NamedDynamic { abs } => { push_int(mut out, 0x40 | (never << 5), 4, base - 1 - abs); push_text(mut out, 0, 7, f.value) }
+            .Literal => { push_text(mut out, 0x20 | (never << 4), 3, f.name); push_text(mut out, 0, 7, f.value) }
+        }
+    }
+    if required > 0 { e.sent.push(Sent { stream, required, refs }) }
+}
+
+/// Whether the section may refer to entries the peer might not have yet.
+priv fn QpackEncoder.may_wait(e: QpackEncoder, stream: u64) -> bool {
+    let waiting: Vec<u64> = []
+    for s in e.sent {
+        if s.required <= e.known { continue }
+        if s.stream == stream { return true }
+        let counted = for w in waiting { if w == s.stream { break true } } else { false }
+        if !counted { waiting.push(s.stream) }
+    }
+    waiting.len() < e.blocked
+}
+
+/// A field without a full match in the static table; `i` as `static_find` gives it.
+priv fn QpackEncoder.choose(mut e: QpackEncoder, f: Field, i: u64, may_wait: bool) -> Line {
+    let same: Option<u64> = .None
+    let named: Option<u64> = .None
+    let at = e.t.list.len()
+    while at > e.t.gone {
+        at -= 1
+        if e.t.list[at].name.len != f.name.len || e.t.list[at].name != f.name { continue }
+        let abs = e.t.oldest() + at - e.t.gone
+        if e.t.list[at].value == f.value { same = .Some(abs); break }
+        if named is .None { named = .Some(abs) }
+    }
+    // Older entries are surely there; newer ones only if the stream may wait.
+    let safe = if may_wait { e.t.inserted } else { e.known }
+    if same is .Some(abs) && abs < safe { return .Dynamic { abs } }
+    let plain: Line = if i < 198 { .Named { i: i - 99 } } else if named is .Some(abs) && abs < safe { .NamedDynamic { abs } } else { .Literal }
+    if same is .Some(_) || !repeats(f.name) { return plain }
+    let n = entry_size(f.name, f.value)
+    if n > e.t.room / 2 || !e.make_room(n) { return plain }
+    // Making room may have dropped the entry whose name we wanted.
+    if i < 198 {
+        push_int(mut e.out, 0xc0, 6, i - 99)
+        push_text(mut e.out, 0, 7, f.value)
+    } else if named is .Some(abs) && e.t.has(abs) {
+        push_int(mut e.out, 0x80, 6, e.t.inserted - 1 - abs)
+        push_text(mut e.out, 0, 7, f.value)
+    } else {
+        push_text(mut e.out, 0x40, 5, f.name)
+        push_text(mut e.out, 0, 7, f.value)
+    }
+    e.t.add(Entry { name: f.name.clone(), value: f.value.clone(), name_size: f.name.len, value_size: f.value.len })
+    if may_wait { return .Dynamic { abs: e.t.inserted - 1 } }
+    if plain is .NamedDynamic { abs } && !e.t.has(abs) { .Literal } else { plain }
+}
+
+/// Values of these names differ from one message to the next.
+priv fn repeats(name: str) -> bool {
+    match name {
+        ":path" | "content-length" | "date" | "etag" | "age" | "last-modified" | "if-none-match" | "if-modified-since" | "location" | "range" | "content-range" | "set-cookie" => false
+        _ => true
+    }
+}
+
+/// Drops old entries until `n` bytes fit; only those that nobody refers to and the peer is known to have.
+priv fn QpackEncoder.make_room(mut e: QpackEncoder, n: u64) -> bool {
+    let free = e.t.room - e.t.size
+    let at = e.t.gone
+    let abs = e.t.oldest()
+    while free < n {
+        if at == e.t.list.len() || e.t.list[at].refs > 0 || abs >= e.known { return false }
+        free += e.t.list[at].name_size + e.t.list[at].value_size + ENTRY_COST
+        at += 1
+        abs += 1
+    }
+    let goal = e.t.room - n
+    while e.t.size > goal { e.t.evict() }
+    true
+}
+
+/// Takes bytes of the peer's decoder stream.
+pub fn QpackEncoder.feed(mut e: QpackEncoder, bytes: [u8]) fails { QpackError } {
+    e.buf.push_bytes(bytes)
+    let buf = std.mem.replace<std.bytes.Bytes>(mut e.buf, std.bytes.Bytes.new())
+    let at: u64 = 0
+    loop {
+        let next = at
+        try { e.instruction(buf.view_of(), mut next)? } catch {
+            Halt.Short => break
+            Halt.Large | Halt.Bad => fail QpackError.Broken
+        }
+        at = next
+    }
+    buf.consume(at)
+    e.buf = buf
+}
+
+priv fn QpackEncoder.instruction(mut e: QpackEncoder, b: [u8], mut at: u64) fails { Halt } {
+    if at >= b.len { fail Halt.Short }
+    let x = b[at]
+    if x & 0x80 != 0 {
+        let stream = read_int(b, mut at, 7)?
+        let i = for i in 0..e.sent.len() { if e.sent[i].stream == stream { break i } } else { fail Halt.Bad }
+        if e.sent[i].required > e.known { e.known = e.sent[i].required }
+        e.forget(i)
+        return
+    }
+    if x & 0x40 != 0 {
+        let stream = read_int(b, mut at, 6)?
+        let i: u64 = 0
+        while i < e.sent.len() { if e.sent[i].stream == stream { e.forget(i) } else { i += 1 } }
+        return
+    }
+    let n = read_int(b, mut at, 6)?
+    if n == 0 || n > e.t.inserted - e.known { fail Halt.Bad }
+    e.known += n
+}
+
+priv fn QpackEncoder.forget(mut e: QpackEncoder, i: u64) {
+    for abs in e.sent[i].refs {
+        let at = e.t.at(abs)
+        e.t.list[at].refs -= 1
+    }
+    let _ = e.sent.remove(i) ?? Sent { stream: 0, required: 0, refs: [] }
+}
+
+/// Bytes for our encoder stream.
+pub fn QpackEncoder.take(mut e: QpackEncoder) -> Vec<u8> {
+    if e.out.is_empty() { return [] }
+    std.mem.replace<std.bytes.Bytes>(mut e.out, std.bytes.Bytes.new()).into_vec()
+}
