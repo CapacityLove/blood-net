@@ -512,7 +512,8 @@ func main() {
 	theirClient("big streams, loss 5% and reordering", &lossy, some, false)
 	theirClient("key update, loss 5% and reordering", &lossy, some, false, "turn=1")
 	theirClient("damaged datagrams", &noisy, some, false)
-	theirClient("address change", &faults{rebind: 400}, big, false)
+	// The server asks the new address again after 100 ms if the first question is lost, so this has to last longer.
+	theirClient("address change", &faults{rebind: 400}, load{4, 20000000, 2, 200, 80}, false)
 
 	if *peers != "" {
 		pages := func(n int) string {
