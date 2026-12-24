@@ -1,0 +1,9 @@
+/// sshdemo: a command-line SSH client and a small server around `ssh`, with sockets, files and processes.
+Package {
+    name: "sshdemo"
+    src: "src"
+    entry: "sshdemo.main"
+    deps: [
+        Dep { name: "ssh", caps: [.Fs] }
+    ]
+}

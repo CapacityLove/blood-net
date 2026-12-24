@@ -1,0 +1,505 @@
+/// SFTP version 3 (draft-ietf-secsh-filexfer-02), both sides, without I/O.
+///
+/// Feed `receive` with the data of a channel whose `sftp` subsystem was accepted and send what `output` holds on that channel.
+/// Requests may overlap: every answer carries the number of its request.
+namespace ssh
+
+/// The most data in one read or write. Every server takes this much.
+pub const SFTP_CHUNK: u64 = 32_768
+
+priv const SFTP_MAX: u64 = 262_144
+
+priv const FX_INIT: u8 = 1
+priv const FX_VERSION: u8 = 2
+priv const FX_OPEN: u8 = 3
+priv const FX_CLOSE: u8 = 4
+priv const FX_READ: u8 = 5
+priv const FX_WRITE: u8 = 6
+priv const FX_LSTAT: u8 = 7
+priv const FX_FSTAT: u8 = 8
+priv const FX_SETSTAT: u8 = 9
+priv const FX_FSETSTAT: u8 = 10
+priv const FX_OPENDIR: u8 = 11
+priv const FX_READDIR: u8 = 12
+priv const FX_REMOVE: u8 = 13
+priv const FX_MKDIR: u8 = 14
+priv const FX_RMDIR: u8 = 15
+priv const FX_REALPATH: u8 = 16
+priv const FX_STAT: u8 = 17
+priv const FX_RENAME: u8 = 18
+priv const FX_READLINK: u8 = 19
+priv const FX_SYMLINK: u8 = 20
+priv const FX_STATUS: u8 = 101
+priv const FX_HANDLE: u8 = 102
+priv const FX_DATA: u8 = 103
+priv const FX_NAME: u8 = 104
+priv const FX_ATTRS: u8 = 105
+priv const FX_EXTENDED: u8 = 200
+
+priv const POSIX_RENAME: str = "posix-rename@openssh.com"
+
+/// The SFTP status codes.
+@derive(Eq, Show, Copy)
+pub enum SftpStatus { Ok, Eof, NoSuchFile, PermissionDenied, Failure, BadMessage, Unsupported }
+
+priv fn SftpStatus.code(s: SftpStatus) -> u32 {
+    match s { .Ok => 0, .Eof => 1, .NoSuchFile => 2, .PermissionDenied => 3, .Failure => 4, .BadMessage => 5, .Unsupported => 8 }
+}
+
+priv fn status_of(code: u32) -> SftpStatus {
+    match code { 0 => .Ok, 1 => .Eof, 2 => .NoSuchFile, 3 => .PermissionDenied, 5 => .BadMessage, 8 => .Unsupported, _ => .Failure }
+}
+
+/// What is known, or to be set, about a file.
+@derive(Eq, Copy)
+pub struct Attrs {
+    pub size: Option<u64> = .None
+    /// User and group numbers.
+    pub owner: Option<(u32, u32)> = .None
+    /// The POSIX mode with the file type bits: `0o100644`, `0o040755`.
+    pub mode: Option<u32> = .None
+    /// Access and modification times, seconds since 1970.
+    pub times: Option<(u32, u32)> = .None
+}
+
+pub fn Attrs.is_dir(a: Attrs) -> bool { (a.mode ?? 0) & 0o170000 == 0o040000 }
+
+/// How a file is opened: the SFTP `pflags`.
+@derive(Copy, Eq)
+pub struct SftpOpen {
+    pub read: bool = false
+    pub write: bool = false
+    pub append: bool = false
+    pub create: bool = false
+    pub truncate: bool = false
+    /// Fail when the file exists.
+    pub exclusive: bool = false
+}
+
+pub struct SftpName { pub name: str, pub attrs: Attrs }
+
+/// A server's answer.
+pub enum SftpReply {
+    /// The session works. Requests may be sent before it as well.
+    Version { version: u32 }
+    /// The outcome of a request without a result, the end of a file or directory, or an error.
+    Status { status: SftpStatus, message: str }
+    Handle { handle: Vec<u8> }
+    Data { bytes: Vec<u8> }
+    Names { names: Vec<SftpName> }
+    Attrs { attrs: Attrs }
+}
+
+/// What a client asks of a server.
+pub enum SftpAsk {
+    Open { path: str, how: SftpOpen, attrs: Attrs }
+    Close { handle: Vec<u8> }
+    Read { handle: Vec<u8>, at: u64, len: u32 }
+    Write { handle: Vec<u8>, at: u64, bytes: Vec<u8> }
+    Stat { path: str, follow: bool }
+    StatHandle { handle: Vec<u8> }
+    SetStat { path: str, attrs: Attrs }
+    SetStatHandle { handle: Vec<u8>, attrs: Attrs }
+    OpenDir { path: str }
+    ReadDir { handle: Vec<u8> }
+    Remove { path: str }
+    MakeDir { path: str, attrs: Attrs }
+    RemoveDir { path: str }
+    RealPath { path: str }
+    /// `replace`: the target may exist (`posix-rename@openssh.com`).
+    Rename { from: str, to: str, replace: bool }
+    ReadLink { path: str }
+    SymLink { target: str, link: str }
+}
+
+priv fn put_attrs(mut out: std.bytes.Bytes, a: Attrs) {
+    let flags: u32 = 0
+    if a.size is .Some(_) { flags |= 1 }
+    if a.owner is .Some(_) { flags |= 2 }
+    if a.mode is .Some(_) { flags |= 4 }
+    if a.times is .Some(_) { flags |= 8 }
+    out.push_u32_be(flags)
+    if a.size is .Some(n) { put_u64(mut out, n) }
+    if a.owner is .Some(o) {
+        out.push_u32_be(o.0)
+        out.push_u32_be(o.1)
+    }
+    if a.mode is .Some(m) { out.push_u32_be(m) }
+    if a.times is .Some(t) {
+        out.push_u32_be(t.0)
+        out.push_u32_be(t.1)
+    }
+}
+
+priv fn put_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u32_be((v >> 32).to_u32())
+    out.push_u32_be((v & 0xffff_ffff).to_u32())
+}
+
+priv fn get_attrs(mut r: Reader, src: [u8]) -> Attrs fails { BadMessage } {
+    let flags = r.u32(src)?
+    let a = Attrs {}
+    if flags & 1 != 0 { a.size = .Some(r.u64(src)?) }
+    if flags & 2 != 0 {
+        let user = r.u32(src)?
+        a.owner = .Some((user, r.u32(src)?))
+    }
+    if flags & 4 != 0 { a.mode = .Some(r.u32(src)?) }
+    if flags & 8 != 0 {
+        let access = r.u32(src)?
+        a.times = .Some((access, r.u32(src)?))
+    }
+    if flags & 0x8000_0000 != 0 {
+        for _ in 0..r.u32(src)? {
+            let _ = r.span(src)?
+            let _ = r.span(src)?
+        }
+    }
+    a
+}
+
+/// Packets with a four-byte length in front: what both sides share.
+priv struct Frames { priv input: std.bytes.Bytes, priv at: u64 = 0, priv out: std.bytes.Bytes }
+
+priv fn frames() -> Frames { Frames { input: std.bytes.Bytes.new(), out: std.bytes.Bytes.new() } }
+
+/// The next whole packet without its length. What was read is removed when no whole packet is left: removing every packet by
+/// itself would move all the rest every time.
+priv fn next_frame(mut io: Frames) -> Option<Vec<u8>> fails { BadMessage } {
+    let left = io.input.len() - io.at
+    let n: u64 = if left < 4 { 0 } else { std.bytes.load_u32_be(io.input.view_of(), io.at).to_u64() }
+    if left >= 4 && (n == 0 || n > SFTP_MAX) { fail BadMessage {} }
+    if left < 4 + n {
+        io.input.consume(io.at)
+        io.at = 0
+        return .None
+    }
+    let from = io.at + 4
+    io.at = from + n
+    .Some(std.slice.to_vec(io.input.view_of()[from..from + n]))
+}
+
+/// The client side.
+pub struct SftpClient { priv io: Frames, priv next: u32 = 1, priv version: u32 = 0 }
+
+pub fn SftpClient.new() -> SftpClient {
+    let c = SftpClient { io: frames() }
+    put_bytes(mut c.io.out, [FX_INIT, 0, 0, 0, 3])
+    c
+}
+
+pub fn SftpClient.output(c: SftpClient) -> [u8] from { c } { c.io.out.view_of() }
+
+pub fn SftpClient.sent(mut c: SftpClient, n: u64) { c.io.out.consume(n) }
+
+pub fn SftpClient.receive(mut c: SftpClient, bytes: [u8]) { c.io.input.push_bytes(bytes) }
+
+priv fn SftpClient.start(mut c: SftpClient, kind: u8) -> (u32, std.bytes.Bytes) {
+    let id = c.next
+    c.next = c.next.wrapping_add(1)
+    let m = message(kind)
+    m.push_u32_be(id)
+    (id, m)
+}
+
+priv fn SftpClient.with(mut c: SftpClient, kind: u8, subject: [u8]) -> u32 {
+    let (id, m) = c.start(kind)
+    put_bytes(mut m, subject)
+    put_bytes(mut c.io.out, m.view_of())
+    id
+}
+
+/// Every request answers its number, to be matched with `SftpClient.poll`.
+pub fn SftpClient.open(mut c: SftpClient, path: str, how: SftpOpen, attrs: Attrs = Attrs {}) -> u32 {
+    let (id, m) = c.start(FX_OPEN)
+    put_bytes(mut m, path)
+    let flags: u32 = 0
+    if how.read { flags |= 1 }
+    if how.write { flags |= 2 }
+    if how.append { flags |= 4 }
+    if how.create { flags |= 8 }
+    if how.truncate { flags |= 16 }
+    if how.exclusive { flags |= 32 }
+    m.push_u32_be(flags)
+    put_attrs(mut m, attrs)
+    put_bytes(mut c.io.out, m.view_of())
+    id
+}
+
+pub fn SftpClient.close(mut c: SftpClient, handle: [u8]) -> u32 { c.with(FX_CLOSE, handle) }
+
+pub fn SftpClient.read(mut c: SftpClient, handle: [u8], at: u64, len: u32) -> u32 {
+    let (id, m) = c.start(FX_READ)
+    put_bytes(mut m, handle)
+    put_u64(mut m, at)
+    m.push_u32_be(len)
+    put_bytes(mut c.io.out, m.view_of())
+    id
+}
+
+/// Writes at most `SFTP_CHUNK` bytes.
+pub fn SftpClient.write(mut c: SftpClient, handle: [u8], at: u64, bytes: [u8]) -> u32 requires bytes.len <= SFTP_CHUNK {
+    let (id, m) = c.start(FX_WRITE)
+    put_bytes(mut m, handle)
+    put_u64(mut m, at)
+    put_bytes(mut m, bytes)
+    put_bytes(mut c.io.out, m.view_of())
+    id
+}
+
+/// `follow`: about the file a symbolic link leads to, not the link.
+pub fn SftpClient.stat(mut c: SftpClient, path: str, follow: bool = true) -> u32 { c.with(if follow { FX_STAT } else { FX_LSTAT }, path) }
+
+pub fn SftpClient.stat_handle(mut c: SftpClient, handle: [u8]) -> u32 { c.with(FX_FSTAT, handle) }
+
+pub fn SftpClient.set_stat(mut c: SftpClient, path: str, attrs: Attrs) -> u32 { c.with_attrs(FX_SETSTAT, path, attrs) }
+
+pub fn SftpClient.set_stat_handle(mut c: SftpClient, handle: [u8], attrs: Attrs) -> u32 { c.with_attrs(FX_FSETSTAT, handle, attrs) }
+
+priv fn SftpClient.with_attrs(mut c: SftpClient, kind: u8, subject: [u8], attrs: Attrs) -> u32 {
+    let (id, m) = c.start(kind)
+    put_bytes(mut m, subject)
+    put_attrs(mut m, attrs)
+    put_bytes(mut c.io.out, m.view_of())
+    id
+}
+
+pub fn SftpClient.open_dir(mut c: SftpClient, path: str) -> u32 { c.with(FX_OPENDIR, path) }
+
+/// Some of the names. Ask again until the status is `Eof`.
+pub fn SftpClient.read_dir(mut c: SftpClient, handle: [u8]) -> u32 { c.with(FX_READDIR, handle) }
+
+pub fn SftpClient.remove(mut c: SftpClient, path: str) -> u32 { c.with(FX_REMOVE, path) }
+
+pub fn SftpClient.make_dir(mut c: SftpClient, path: str, attrs: Attrs = Attrs {}) -> u32 { c.with_attrs(FX_MKDIR, path, attrs) }
+
+pub fn SftpClient.remove_dir(mut c: SftpClient, path: str) -> u32 { c.with(FX_RMDIR, path) }
+
+/// The full path, answered as one name.
+pub fn SftpClient.real_path(mut c: SftpClient, path: str) -> u32 { c.with(FX_REALPATH, path) }
+
+pub fn SftpClient.read_link(mut c: SftpClient, path: str) -> u32 { c.with(FX_READLINK, path) }
+
+/// Fails when `to` exists, unless `replace`, which needs an OpenSSH extension that most servers have.
+pub fn SftpClient.rename(mut c: SftpClient, from: str, to: str, replace: bool = false) -> u32 {
+    let (id, m) = c.start(if replace { FX_EXTENDED } else { FX_RENAME })
+    if replace { put_bytes(mut m, POSIX_RENAME) }
+    put_bytes(mut m, from)
+    put_bytes(mut m, to)
+    put_bytes(mut c.io.out, m.view_of())
+    id
+}
+
+/// OpenSSH takes the target first, against the draft, and everybody follows it.
+pub fn SftpClient.sym_link(mut c: SftpClient, target: str, link: str) -> u32 {
+    let (id, m) = c.start(FX_SYMLINK)
+    put_bytes(mut m, target)
+    put_bytes(mut m, link)
+    put_bytes(mut c.io.out, m.view_of())
+    id
+}
+
+/// The next answer and the number of its request; the version comes with the number 0.
+pub fn SftpClient.poll(mut c: SftpClient) -> Option<(u32, SftpReply)> fails { BadMessage } {
+    let .Some(msg) = next_frame(mut c.io)? else { return .None }
+    let r = reader(msg)
+    let kind = r.byte(msg)?
+    let id = r.u32(msg)?
+    if kind == FX_VERSION {
+        if c.version != 0 || id < 3 { fail BadMessage {} }
+        c.version = id
+        return .Some((0, SftpReply.Version { version: id }))
+    }
+    let reply: SftpReply = match kind {
+        FX_STATUS => {
+            let code = r.u32(msg)?
+            // Servers older than version 3 send no text.
+            let text = if r.left() > 0 { r.text(msg)? } else { "" }
+            SftpReply.Status { status: status_of(code), message: text }
+        }
+        FX_HANDLE => SftpReply.Handle { handle: r.bytes(msg)? }
+        FX_DATA => SftpReply.Data { bytes: r.bytes(msg)? }
+        FX_ATTRS => SftpReply.Attrs { attrs: get_attrs(mut r, msg)? }
+        FX_NAME => {
+            let names: Vec<SftpName> = []
+            for _ in 0..r.u32(msg)? {
+                let (a, b) = r.span(msg)?
+                let _ = r.span(msg)?
+                names.push(SftpName { name: std.text.from_utf8_lossy(msg[a..b]), attrs: get_attrs(mut r, msg)? })
+            }
+            SftpReply.Names { names }
+        }
+        _ => fail BadMessage {}
+    }
+    .Some((id, reply))
+}
+
+/// The server side: it reads requests and writes answers; the files are yours.
+pub struct SftpServer { priv io: Frames, priv ready: bool = false }
+
+pub fn SftpServer.new() -> SftpServer { SftpServer { io: frames() } }
+
+pub fn SftpServer.output(s: SftpServer) -> [u8] from { s } { s.io.out.view_of() }
+
+pub fn SftpServer.sent(mut s: SftpServer, n: u64) { s.io.out.consume(n) }
+
+pub fn SftpServer.receive(mut s: SftpServer, bytes: [u8]) { s.io.input.push_bytes(bytes) }
+
+/// How many received bytes were not read yet, to know what may be reported with `Conn.consumed`.
+pub fn SftpServer.waiting(s: SftpServer) -> u64 { s.io.input.len() - s.io.at }
+
+/// The next request and its number. Every request needs exactly one answer. After `BadMessage` close the channel.
+pub fn SftpServer.poll(mut s: SftpServer) -> Option<(u32, SftpAsk)> fails { BadMessage } {
+    loop {
+        let .Some(msg) = next_frame(mut s.io)? else { return .None }
+        let r = reader(msg)
+        let kind = r.byte(msg)?
+        let id = r.u32(msg)?
+        if !s.ready {
+            if kind != FX_INIT { fail BadMessage {} }
+            s.ready = true
+            let m = message(FX_VERSION)
+            m.push_u32_be(3)
+            put_bytes(mut m, POSIX_RENAME)
+            put_bytes(mut m, "1")
+            put_bytes(mut s.io.out, m.view_of())
+            continue
+        }
+        // A damaged request, or a name that is not UTF-8, spoils only itself: the packets have their lengths.
+        let ask = read_ask(kind, msg, r) catch {
+            BadMessage { .. } => {
+                s.status(id, .BadMessage)
+                continue
+            }
+        }
+        if ask is .Some(known) { return .Some((id, known)) }
+        s.status(id, .Unsupported)
+    }
+}
+
+priv fn read_ask(kind: u8, msg: [u8], move r: Reader) -> Option<SftpAsk> fails { BadMessage } {
+    match kind {
+        FX_OPEN => {
+            let path = r.text(msg)?
+            let f = r.u32(msg)?
+            let how = SftpOpen { read: f & 1 != 0, write: f & 2 != 0, append: f & 4 != 0, create: f & 8 != 0, truncate: f & 16 != 0, exclusive: f & 32 != 0 }
+            .Some(SftpAsk.Open { path, how, attrs: get_attrs(mut r, msg)? })
+        }
+        FX_CLOSE => .Some(SftpAsk.Close { handle: r.bytes(msg)? })
+        FX_READ => {
+            let handle = r.bytes(msg)?
+            let at = r.u64(msg)?
+            .Some(SftpAsk.Read { handle, at, len: r.u32(msg)? })
+        }
+        FX_WRITE => {
+            let handle = r.bytes(msg)?
+            let at = r.u64(msg)?
+            .Some(SftpAsk.Write { handle, at, bytes: r.bytes(msg)? })
+        }
+        FX_LSTAT => .Some(SftpAsk.Stat { path: r.text(msg)?, follow: false })
+        FX_STAT => .Some(SftpAsk.Stat { path: r.text(msg)?, follow: true })
+        FX_FSTAT => .Some(SftpAsk.StatHandle { handle: r.bytes(msg)? })
+        FX_SETSTAT => {
+            let path = r.text(msg)?
+            .Some(SftpAsk.SetStat { path, attrs: get_attrs(mut r, msg)? })
+        }
+        FX_FSETSTAT => {
+            let handle = r.bytes(msg)?
+            .Some(SftpAsk.SetStatHandle { handle, attrs: get_attrs(mut r, msg)? })
+        }
+        FX_OPENDIR => .Some(SftpAsk.OpenDir { path: r.text(msg)? })
+        FX_READDIR => .Some(SftpAsk.ReadDir { handle: r.bytes(msg)? })
+        FX_REMOVE => .Some(SftpAsk.Remove { path: r.text(msg)? })
+        FX_MKDIR => {
+            let path = r.text(msg)?
+            .Some(SftpAsk.MakeDir { path, attrs: get_attrs(mut r, msg)? })
+        }
+        FX_RMDIR => .Some(SftpAsk.RemoveDir { path: r.text(msg)? })
+        FX_REALPATH => .Some(SftpAsk.RealPath { path: r.text(msg)? })
+        FX_RENAME => {
+            let from = r.text(msg)?
+            .Some(SftpAsk.Rename { from, to: r.text(msg)?, replace: false })
+        }
+        FX_READLINK => .Some(SftpAsk.ReadLink { path: r.text(msg)? })
+        FX_SYMLINK => {
+            let target = r.text(msg)?
+            .Some(SftpAsk.SymLink { target, link: r.text(msg)? })
+        }
+        FX_EXTENDED => {
+            if r.text(msg)? != POSIX_RENAME { return .None }
+            let from = r.text(msg)?
+            .Some(SftpAsk.Rename { from, to: r.text(msg)?, replace: true })
+        }
+        _ => .None
+    }
+}
+
+priv fn answer_to(kind: u8, id: u32) -> std.bytes.Bytes {
+    let m = message(kind)
+    m.push_u32_be(id)
+    m
+}
+
+/// Answers with a status: `Ok` for a request without a result, `Eof` at the end of a file or directory, or an error.
+pub fn SftpServer.status(mut s: SftpServer, id: u32, status: SftpStatus) {
+    let m = answer_to(FX_STATUS, id)
+    m.push_u32_be(status.code())
+    put_bytes(mut m, match status {
+        .Ok => "Success"
+        .Eof => "End of file"
+        .NoSuchFile => "No such file"
+        .PermissionDenied => "Permission denied"
+        .Failure => "Failure"
+        .BadMessage => "Bad message"
+        .Unsupported => "Operation unsupported"
+    })
+    put_bytes(mut m, "")
+    put_bytes(mut s.io.out, m.view_of())
+}
+
+/// Answers `Open` and `OpenDir`: any bytes that will name the file, at most 256.
+pub fn SftpServer.handle(mut s: SftpServer, id: u32, handle: [u8]) requires handle.len <= 256 {
+    let m = answer_to(FX_HANDLE, id)
+    put_bytes(mut m, handle)
+    put_bytes(mut s.io.out, m.view_of())
+}
+
+/// Answers `Read`. It may hold fewer bytes than were asked for, but not none: that is `status(Eof)`.
+pub fn SftpServer.data(mut s: SftpServer, id: u32, bytes: [u8]) {
+    let m = answer_to(FX_DATA, id)
+    put_bytes(mut m, bytes)
+    put_bytes(mut s.io.out, m.view_of())
+}
+
+/// Answers `Stat` and `StatHandle`.
+pub fn SftpServer.attrs(mut s: SftpServer, id: u32, attrs: Attrs) {
+    let m = answer_to(FX_ATTRS, id)
+    put_attrs(mut m, attrs)
+    put_bytes(mut s.io.out, m.view_of())
+}
+
+/// Answers `ReadDir`, and with one name `RealPath` and `ReadLink`. At most about 200 names at a time.
+pub fn SftpServer.names(mut s: SftpServer, id: u32, names: Vec<SftpName>) {
+    let m = answer_to(FX_NAME, id)
+    m.push_u32_be(names.len().to_u32())
+    for n in names {
+        put_bytes(mut m, n.name)
+        put_bytes(mut m, long_name(n))
+        put_attrs(mut m, n.attrs)
+    }
+    put_bytes(mut s.io.out, m.view_of())
+}
+
+/// A line as `ls -l` prints it, which `sftp` shows to people.
+priv fn long_name(n: SftpName) -> str {
+    let mode = n.attrs.mode ?? 0
+    let out = match mode & 0o170000 { 0o040000 => "d", 0o120000 => "l", _ => "-" }.clone()
+    for shift in [6u32, 3u32, 0u32] {
+        let bits = mode >> shift
+        out.push(if bits & 4 != 0 { "r" } else { "-" })
+        out.push(if bits & 2 != 0 { "w" } else { "-" })
+        out.push(if bits & 1 != 0 { "x" } else { "-" })
+    }
+    let owner = n.attrs.owner ?? (0, 0)
+    "$out 1 ${owner.0} ${owner.1} ${n.attrs.size ?? 0} ${n.name}"
+}

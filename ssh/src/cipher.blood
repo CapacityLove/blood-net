@@ -1,0 +1,179 @@
+/// The binary packet protocol (RFC 4253 §6) and its three protections: none before the first key exchange,
+/// chacha20-poly1305@openssh.com (OpenSSH, PROTOCOL.chacha20poly1305) and AES-GCM (RFC 5647 as OpenSSH uses it).
+namespace ssh
+
+/// What a peer may put in one packet. OpenSSH allows the same.
+priv const MAX_PACKET: u64 = 262_144
+priv const TAG: u64 = 16
+
+priv const CHACHA: str = "chacha20-poly1305@openssh.com"
+priv const GCM256: str = "aes256-gcm@openssh.com"
+priv const GCM128: str = "aes128-gcm@openssh.com"
+
+@derive(Eq, Copy)
+priv enum Guarding { Nothing, Chacha, Gcm }
+
+/// A packet that cannot be read: a bad tag, length or padding.
+@derive(Copy)
+struct BadPacket {}
+
+/// One direction of a connection.
+struct Half {
+    priv guarding: Guarding
+    /// The number of the next packet: 32 bits, wraps around (RFC 4253 §6.4).
+    priv seq: u32
+    /// ChaCha20: the packet key and the key of the length field.
+    priv main: [u8; 32]
+    priv head: [u8; 32]
+    priv gcm: std.crypto.AesGcmKey
+    priv iv: [u8; 12]
+    /// The length of the packet at the front of the input, once it is decrypted; 0 before.
+    priv len: u64
+    /// Bytes under the current keys.
+    priv used: u64
+    priv scratch: std.bytes.Bytes
+}
+
+priv fn plain_half() -> Half {
+    Half {
+        guarding: .Nothing, seq: 0, main: [0; 32], head: [0; 32], gcm: std.crypto.Wipe.wipe_blank(), iv: [0; 12], len: 0, used: 0,
+        scratch: std.bytes.Bytes.new(),
+    }
+}
+
+/// How many bytes of key and of IV a cipher takes.
+priv fn cipher_sizes(name: str) -> (u64, u64) { if name == CHACHA { (64, 0) } else if name == GCM256 { (32, 12) } else { (16, 12) } }
+
+fn Half.rekey(mut h: Half, name: str, key: [u8], iv: [u8]) requires key.len == cipher_sizes(name).0 && iv.len == cipher_sizes(name).1 {
+    h.wipe()
+    h.used = 0
+    if name == CHACHA {
+        h.guarding = .Chacha
+        let _ = std.slice.copy_bytes(mut h.main, key[0..32])
+        let _ = std.slice.copy_bytes(mut h.head, key[32..64])
+        return
+    }
+    h.guarding = .Gcm
+    let _ = std.slice.copy_bytes(mut h.iv, iv)
+    try { h.gcm.init_in_place(key)? } catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => cannot(false) }
+}
+
+/// Stops the program instead of sending something unprotected.
+@cold
+priv fn cannot(fine: bool) requires fine { () }
+
+fn Half.wipe(mut h: Half) {
+    std.mem.volatile_zero(mut h.main)
+    std.mem.volatile_zero(mut h.head)
+    std.mem.volatile_zero(mut h.iv)
+    h.gcm.wipe()
+}
+
+/// The original ChaCha20 has a 64-bit counter and a 64-bit nonce; the counter stays below 2^32, so its upper half is the zero
+/// first word of the RFC 8439 nonce.
+priv fn chacha_nonce(seq: u32) -> [u8; 12] {
+    let n: [u8; 12] = [0; 12]
+    std.bytes.store_u32_be_slice(mut n, 8, seq)
+    n
+}
+
+/// The eight last bytes of the IV count packets (RFC 5647 §7.1).
+fn Half.next_iv(mut h: Half) {
+    let next = std.bytes.load_u64_be(h.iv, 4).wrapping_add(1)
+    std.bytes.store_u64_be_slice(mut h.iv, 4, next)
+}
+
+/// Appends `payload` as one packet.
+fn Half.seal(mut h: Half, payload: [u8], mut out: std.bytes.Bytes) requires payload.len < MAX_PACKET {
+    let block: u64 = if h.guarding is .Gcm { 16 } else { 8 }
+    // The length field counts for the block only when it is not protected separately.
+    let counted = 1 + payload.len + if h.guarding is .Nothing { 4 } else { 0 }
+    let pad = block - counted % block
+    if pad < 4 { pad += block }
+    let zeros: [u8; 32] = [0; 32]
+    let len: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut len, 0, (1 + payload.len + pad).to_u32())
+    out.reserve(payload.len + 64)
+    match h.guarding {
+        .Nothing => {
+            out.push_bytes(len)
+            out.push_byte(pad.to_u8())
+            out.push_bytes(payload)
+            out.push_bytes(zeros[0..pad])
+        }
+        .Gcm => {
+            out.push_bytes(len)
+            try { h.gcm.seal_spans(h.iv, len, [pad.to_u8()], payload, zeros[0..pad], mut out)? } catch {
+                std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => cannot(false)
+            }
+            h.next_iv()
+        }
+        .Chacha => {
+            let nonce = chacha_nonce(h.seq)
+            let at = out.len()
+            h.scratch.clear()
+            h.scratch.push_byte(pad.to_u8())
+            h.scratch.push_bytes(payload)
+            h.scratch.push_bytes(zeros[0..pad])
+            try {
+                std.crypto.chacha20_xor(h.head, 0, nonce, len, mut out)?
+                std.crypto.chacha20_xor(h.main, 1, nonce, h.scratch.view_of(), mut out)?
+            } catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => cannot(false) }
+            let tag: [u8; 16] = [0; 16]
+            chacha_tag(h.main, nonce, out.view_of()[at..out.len()], mut tag)
+            out.push_bytes(tag)
+        }
+    }
+    h.seq = h.seq.wrapping_add(1)
+    h.used += 1 + payload.len + pad
+}
+
+priv fn chacha_tag(key: [u8; 32], nonce: [u8; 12], sealed: [u8], mut tag: [u8; 16]) {
+    let block: [u8; 64] = [0; 64]
+    std.crypto.chacha20_block(key, 0, nonce, mut block)
+    std.crypto.poly1305_mac(vtls.array32(block[0..32]), sealed, mut tag)
+    std.mem.volatile_zero(mut block)
+}
+
+/// Reads the packet at the front of `src` into `plain`, which is cleared first. Answers how many bytes it took, or `None` when
+/// the packet has not arrived in full.
+fn Half.open(mut h: Half, src: [u8], mut plain: std.bytes.Bytes) -> Option<u64> fails { BadPacket } {
+    if src.len < 4 { return .None }
+    let nonce = chacha_nonce(h.seq)
+    if h.len == 0 {
+        let len: [u8; 4] = [0; 4]
+        if h.guarding is .Chacha {
+            try { std.crypto.chacha20_xor_into(h.head, 0, nonce, src[0..4], mut len)? } catch { std.crypto.AeadSealError.InputTooLong => fail BadPacket {} }
+        } else {
+            let _ = std.slice.copy_bytes(mut len, src[0..4])
+        }
+        h.len = std.bytes.load_u32_be(len, 0).to_u64()
+        let odd = if h.guarding is .Nothing { (h.len + 4) % 8 } else { h.len % (if h.guarding is .Gcm { 16u64 } else { 8u64 }) }
+        if h.len < 5 || h.len > MAX_PACKET || odd != 0 { fail BadPacket {} }
+    }
+    let end = 4 + h.len
+    let total = end + if h.guarding is .Nothing { 0 } else { TAG }
+    if src.len < total { return .None }
+    plain.clear()
+    match h.guarding {
+        .Nothing => plain.push_bytes(src[4..end])
+        .Gcm => {
+            try { h.gcm.open(h.iv, src[0..4], src[4..total], mut plain)? } catch { _ => fail BadPacket {} }
+            h.next_iv()
+        }
+        .Chacha => {
+            let tag: [u8; 16] = [0; 16]
+            chacha_tag(h.main, nonce, src[0..end], mut tag)
+            if !std.crypto.ct_eq(tag, src[end..total]) { fail BadPacket {} }
+            try { std.crypto.chacha20_xor(h.main, 1, nonce, src[4..end], mut plain)? } catch { _ => fail BadPacket {} }
+        }
+    }
+    let pad = plain.byte(0).to_u64()
+    if pad < 4 || pad + 2 > h.len { fail BadPacket {} }
+    plain.truncate(h.len - pad)
+    plain.consume(1)
+    h.seq = h.seq.wrapping_add(1)
+    h.used += h.len
+    h.len = 0
+    .Some(total)
+}

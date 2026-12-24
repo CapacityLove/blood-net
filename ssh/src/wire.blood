@@ -1,0 +1,88 @@
+/// The SSH wire types (RFC 4251 §5): bytes, integers, strings, multiple-precision integers and name lists.
+namespace ssh
+
+/// A message that ends early or holds a value it may not hold.
+@derive(Eq, Show, Copy)
+pub struct BadMessage {}
+
+/// A reading position in someone else's bytes.
+@derive(Copy)
+pub struct Reader { priv at: u64, priv end: u64 }
+
+pub fn reader(src: [u8], from: u64 = 0) -> Reader { Reader { at: std.num.min(from, src.len), end: src.len } }
+
+pub fn Reader.left(r: Reader) -> u64 { r.end - r.at }
+
+fn Reader.skip(mut r: Reader, n: u64) -> u64 fails { BadMessage } {
+    if r.end - r.at < n { fail BadMessage {} }
+    let at = r.at
+    r.at = at + n
+    at
+}
+
+pub fn Reader.byte(mut r: Reader, src: [u8]) -> u8 fails { BadMessage } {
+    let at = r.skip(1)?
+    src[at]
+}
+
+pub fn Reader.flag(mut r: Reader, src: [u8]) -> bool fails { BadMessage } { r.byte(src)? != 0 }
+
+pub fn Reader.u32(mut r: Reader, src: [u8]) -> u32 fails { BadMessage } {
+    let at = r.skip(4)?
+    std.bytes.load_u32_be(src, at)
+}
+
+pub fn Reader.u64(mut r: Reader, src: [u8]) -> u64 fails { BadMessage } {
+    let at = r.skip(8)?
+    std.bytes.load_u64_be(src, at)
+}
+
+/// The bytes of an SSH `string`, as a range of `src`.
+fn Reader.span(mut r: Reader, src: [u8]) -> (u64, u64) fails { BadMessage } {
+    let n = r.u32(src)?.to_u64()
+    let at = r.skip(n)?
+    (at, at + n)
+}
+
+/// An SSH `string`, copied.
+pub fn Reader.bytes(mut r: Reader, src: [u8]) -> Vec<u8> fails { BadMessage } {
+    let (a, b) = r.span(src)?
+    std.slice.to_vec(src[a..b])
+}
+
+/// An SSH `string` that must be UTF-8.
+pub fn Reader.text(mut r: Reader, src: [u8]) -> str fails { BadMessage } {
+    let (a, b) = r.span(src)?
+    std.text.from_utf8_slice(src[a..b]) catch { std.Malformed { .. } => fail BadMessage {} }
+}
+
+/// Names separated by commas.
+fn Reader.names(mut r: Reader, src: [u8]) -> Vec<str> fails { BadMessage } {
+    let list = r.text(src)?
+    if list == "" { [] } else { list.split(",") }
+}
+
+/// A non-negative `mpint` without its leading zeros.
+fn Reader.number(mut r: Reader, src: [u8]) -> Vec<u8> fails { BadMessage } {
+    let (a, b) = r.span(src)?
+    if a < b && src[a] & 0x80 != 0 { fail BadMessage {} }
+    while a < b && src[a] == 0 { a += 1 }
+    std.slice.to_vec(src[a..b])
+}
+
+pub fn put_bytes(mut out: std.bytes.Bytes, value: [u8]) {
+    out.push_u32_be(value.len.to_u32())
+    out.push_bytes(value)
+}
+
+priv fn put_flag(mut out: std.bytes.Bytes, value: bool) { out.push_byte(if value { 1 } else { 0 }) }
+
+/// A non-negative integer from big-endian bytes as an `mpint`.
+priv fn put_number(mut out: std.bytes.Bytes, value: [u8]) {
+    let at: u64 = 0
+    while at < value.len && value[at] == 0 { at += 1 }
+    let sign = at < value.len && value[at] & 0x80 != 0
+    out.push_u32_be((value.len - at + if sign { 1 } else { 0 }).to_u32())
+    if sign { out.push_byte(0) }
+    out.push_bytes(value[at..value.len])
+}

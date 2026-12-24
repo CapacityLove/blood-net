@@ -1,0 +1,1061 @@
+/// One SSH connection, client or server, without I/O (RFC 4252, 4253, 4254).
+///
+/// Give it what the socket received with `receive`, send what `output` holds, and take events with `poll`. The connection asks
+/// questions through events; it stops reading further input until the answer comes.
+namespace ssh
+
+priv const MSG_DISCONNECT: u8 = 1
+priv const MSG_IGNORE: u8 = 2
+priv const MSG_UNIMPLEMENTED: u8 = 3
+priv const MSG_DEBUG: u8 = 4
+priv const MSG_SERVICE_REQUEST: u8 = 5
+priv const MSG_SERVICE_ACCEPT: u8 = 6
+priv const MSG_EXT_INFO: u8 = 7
+priv const MSG_KEXINIT: u8 = 20
+priv const MSG_NEWKEYS: u8 = 21
+priv const MSG_KEX_HELLO: u8 = 30
+priv const MSG_KEX_REPLY: u8 = 31
+priv const MSG_AUTH_REQUEST: u8 = 50
+priv const MSG_AUTH_FAILURE: u8 = 51
+priv const MSG_AUTH_SUCCESS: u8 = 52
+priv const MSG_AUTH_BANNER: u8 = 53
+priv const MSG_AUTH_KEY_OK: u8 = 60
+priv const MSG_GLOBAL_REQUEST: u8 = 80
+priv const MSG_REQUEST_FAILURE: u8 = 82
+priv const MSG_OPEN: u8 = 90
+priv const MSG_OPEN_DONE: u8 = 91
+priv const MSG_OPEN_FAILED: u8 = 92
+priv const MSG_WINDOW: u8 = 93
+priv const MSG_DATA: u8 = 94
+priv const MSG_MORE_DATA: u8 = 95
+priv const MSG_EOF: u8 = 96
+priv const MSG_CLOSE: u8 = 97
+priv const MSG_REQUEST: u8 = 98
+priv const MSG_DONE: u8 = 99
+priv const MSG_FAILED: u8 = 100
+
+priv const STRICT_CLIENT: str = "kex-strict-c-v00@openssh.com"
+priv const STRICT_SERVER: str = "kex-strict-s-v00@openssh.com"
+priv const SOFTWARE: str = "SSH-2.0-blood_ssh_0.1"
+priv const SIG_ALGORITHMS: str = "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,rsa-sha2-512,rsa-sha2-256"
+
+/// How much a peer may send before this side allows more.
+priv const WINDOW: u32 = 4_194_304
+/// The most data in one message, both ways.
+priv const CHUNK: u32 = 32_768
+/// `send` takes no more while this much output waits.
+priv const FULL: u64 = 1_048_576
+/// Reading stops while so many events wait to be taken, and the connection ends when so much input waits.
+priv const MAX_EVENTS: u64 = 256
+priv const MAX_WAITING: u64 = 4_194_304
+priv const MAX_CHANNELS: u64 = 64
+/// Requests to log in, not counting questions whether a key would do.
+priv const MAX_AUTH_TRIES: u32 = 20
+/// Lines a server may say before its version (RFC 4253 §4.2).
+priv const MAX_GREETING: u64 = 65_536
+
+/// Which algorithms to use and when to change keys. Empty lists mean everything supported, best first.
+pub struct Options {
+    /// `mlkem768x25519-sha256`, `curve25519-sha256`.
+    pub kex: Vec<str> = []
+    /// `chacha20-poly1305@openssh.com`, `aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`.
+    pub ciphers: Vec<str> = []
+    /// New keys after this many bytes in either direction.
+    pub rekey_bytes: u64 = 1_073_741_824
+}
+
+pub struct ClientConfig {
+    pub user: str
+    /// Tried in this order, before the password.
+    pub keys: Vec<PrivateKey> = []
+    pub password: Option<str> = .None
+    /// The host key kinds to ask for, from `known_kinds`; empty means any.
+    pub host_kinds: Vec<str> = []
+    pub options: Options = Options {}
+}
+
+pub struct ServerConfig {
+    /// At most one key of each kind.
+    pub host_keys: Vec<PrivateKey>
+    pub passwords: bool = false
+    pub options: Options = Options {}
+}
+
+/// What a client asks of a session channel. Every one waits for `Conn.answer`.
+pub enum Ask {
+    Exec { command: str }
+    Shell
+    Subsystem { name: str }
+    Env { name: str, value: str }
+    Pty { term: str, columns: u32, rows: u32 }
+    Resize { columns: u32, rows: u32 }
+    Signal { name: str }
+}
+
+pub enum Event {
+    /// Client: is this the key of the right host? Answer with `trust`.
+    HostKey { key: PublicKey }
+    /// Server: may this user log in with this key? Answer with `allow`. The same key can be asked about twice; when `proved`,
+    /// the client has shown that it holds the private key.
+    AuthKey { user: str, key: PublicKey, proved: bool }
+    /// Server: is this the user's password? Answer with `allow`.
+    AuthPassword { user: str, password: str }
+    /// The server's text to show before login.
+    Banner { text: str }
+    /// Logged in: channels may be opened.
+    Ready
+    /// Client: a channel asked for with `open` works, or was refused. Server: the client opened a session.
+    Opened { channel: u32 }
+    Refused { channel: u32 }
+    /// Server: answer with `answer`.
+    Asked { channel: u32, ask: Ask }
+    /// Client: the answers to `exec` and the like, in their order.
+    Answered { channel: u32, ok: bool }
+    /// Call `consumed` when the bytes were used.
+    Data { channel: u32, bytes: Vec<u8> }
+    /// Data for stderr, to be `consumed` as well.
+    Stderr { channel: u32, bytes: Vec<u8> }
+    /// The peer will send nothing more on this channel.
+    Eof { channel: u32 }
+    /// The command's exit status.
+    Exit { channel: u32, code: u32 }
+    /// The command died of a signal, named without `SIG`.
+    Killed { channel: u32, signal: str }
+    Closed { channel: u32 }
+    /// The keys were changed.
+    Rekeyed
+    /// The connection is over: send what `output` holds and close the socket. `failed` is false after an orderly `close`.
+    Ended { why: str, failed: bool }
+}
+
+@derive(Eq, Copy)
+priv enum Waits { No, Trust, Allow }
+
+@derive(Eq, Copy)
+priv enum AuthTry { Start, Key { at: u64 }, Password, Over }
+
+priv struct Channel {
+    priv id: u32
+    priv peer: u32
+    priv open: bool
+    /// What the peer may still send, and what was read and not yet given back to it.
+    priv room_in: u32
+    priv owed: u32
+    priv room_out: u32
+    priv chunk_out: u32
+    priv eof_out: bool = false
+    priv close_out: bool = false
+    /// Server: which requests want an answer, in order.
+    priv asks: std.VecDeque<bool>
+}
+
+/// What the server was asked and `allow` answers.
+priv struct AuthAsk { priv proved: bool, priv algorithm: str, priv blob: Vec<u8>, priv user: str }
+
+/// Why the connection must end: a reason code of RFC 4253 §11.1 and a text.
+///
+/// `why` goes to the peer, so it never holds the peer's own words; those go to `note`, which only the program sees.
+priv struct Broken { priv code: u32, priv why: str, priv note: str = "" }
+
+pub struct Conn {
+    priv client: bool
+    priv user: str
+    priv keys: Vec<PrivateKey>
+    priv password: Option<str>
+    priv passwords: bool
+    priv kexes: Vec<str>
+    priv ciphers: Vec<str>
+    priv host_kinds: Vec<str>
+    priv rekey_bytes: u64
+    priv rand: Rand
+
+    priv input: std.bytes.Bytes
+    priv out: std.bytes.Bytes
+    priv plain: std.bytes.Bytes
+    priv events: std.VecDeque<Event>
+    priv read: Half
+    priv write: Half
+    priv ended: bool = false
+    /// Too many events wait: the input is not read further.
+    priv paused: bool = false
+    /// The transport ended while paused.
+    priv gone: bool = false
+    /// `close` waits for the end of a key exchange.
+    priv closing: bool = false
+    priv waits: Waits = .No
+
+    /// The line as it came, without its CR LF: the exchange hash covers every byte of it.
+    priv peer_version: Vec<u8> = []
+    priv greeting: u64 = 0
+    priv packets_in: u64 = 0
+    /// This side's KEXINIT is out and its NEWKEYS is not.
+    priv kexing: bool = false
+    priv my_offer: Vec<u8> = []
+    priv peer_offer: Vec<u8> = []
+    /// The peer's KEXINIT came and its NEWKEYS did not.
+    priv peer_kexing: bool = false
+    priv skip_guess: bool = false
+    priv strict: bool = false
+    priv ext_info: bool = false
+    priv kex: str = ""
+    priv host_alg: str = ""
+    priv cipher_out: str = ""
+    priv cipher_in: str = ""
+    priv secret: Option<KexSecret> = .None
+    priv shared: Vec<u8> = []
+    priv hash: [u8; 32] = [0; 32]
+    priv session: Option<[u8; 32]> = .None
+    priv host_key: Option<PublicKey> = .None
+    /// Messages that wait for the end of a key exchange.
+    priv held: Vec<Vec<u8>> = []
+
+    priv authed: bool = false
+    priv trying: AuthTry = .Start
+    priv tries: u32 = 0
+    priv service: bool = false
+    priv ask: Option<AuthAsk> = .None
+
+    priv channels: Vec<Channel> = []
+    priv next_id: u32 = 0
+}
+
+priv fn conn_new(client: bool, options: Options, seed: [u8; 32]) -> Conn {
+    let c = Conn {
+        client, user: "", keys: [], password: .None, passwords: false,
+        kexes: if options.kex.is_empty() { [KEX_HYBRID, KEX_CURVE, KEX_CURVE_OLD] } else { options.kex.clone() },
+        ciphers: if options.ciphers.is_empty() { [CHACHA, GCM256, GCM128] } else { options.ciphers.clone() },
+        host_kinds: [], rekey_bytes: options.rekey_bytes, rand: Rand { key: seed },
+        input: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), events: std.VecDeque.new<Event>(),
+        read: plain_half(), write: plain_half(),
+    }
+    c.out.push_str("$SOFTWARE\r\n")
+    c
+}
+
+/// A client. `seed` is 32 random bytes from the system, never used twice.
+pub fn Conn.client(move config: ClientConfig, seed: [u8; 32]) -> Conn {
+    let c = conn_new(true, config.options, seed)
+    let ClientConfig { user, keys, password, host_kinds, .. } = config
+    c.user = user
+    c.keys = keys
+    c.password = password
+    let usable = [k.clone() for k in host_kinds if verifiable().contains(k)]
+    let kinds = if usable.is_empty() { verifiable() } else { usable }
+    for kind in kinds {
+        if kind == "ssh-rsa" {
+            c.host_kinds.push("rsa-sha2-512")
+            c.host_kinds.push("rsa-sha2-256")
+        } else if !c.host_kinds.contains(kind) { c.host_kinds.push(kind.clone()) }
+    }
+    c.start_kex()
+    c
+}
+
+/// A server for one accepted connection.
+pub fn Conn.server(move config: ServerConfig, seed: [u8; 32]) -> Conn {
+    let c = conn_new(false, config.options, seed)
+    let ServerConfig { host_keys, passwords, .. } = config
+    c.passwords = passwords
+    for k in host_keys { c.host_kinds.push(k.public().kind()) }
+    c.keys = host_keys
+    c.start_kex()
+    c
+}
+
+/// Bytes to send. Remove what was sent with `sent`.
+pub fn Conn.output(c: Conn) -> [u8] from { c } { c.out.view_of() }
+
+pub fn Conn.sent(mut c: Conn, n: u64) { c.out.consume(n) }
+
+pub fn Conn.is_ready(c: Conn) -> bool { c.authed && !c.ended }
+
+/// The key exchange method and the cipher in use, for logs.
+pub fn Conn.algorithms(c: Conn) -> (str, str) { (c.kex.clone(), c.cipher_out.clone()) }
+
+/// The next event. Take them all after every `receive`: while many wait, no more input is read, and at last the connection ends.
+pub fn Conn.poll(mut c: Conn) -> Option<Event> {
+    if c.paused && c.events.len() < MAX_EVENTS / 2 { c.pump() }
+    if c.gone && !c.paused && !c.ended { c.finish("the peer closed the connection", true) }
+    c.events.pop_front()
+}
+
+/// Tells that `n` bytes from `Data` or `Stderr` were used, which lets the peer send as many more. Without this a channel stops
+/// after 4 MiB; a program that passes the data on should call it when the data has really gone.
+pub fn Conn.consumed(mut c: Conn, channel: u32, n: u64) {
+    let .Some(i) = c.find(channel) else { return }
+    // Never more than was received.
+    let used = WINDOW - c.channels[i].room_in - c.channels[i].owed
+    c.channels[i].owed += std.num.min(n, used.to_u64()).to_u32()
+    if c.channels[i].owed < WINDOW / 2 || c.channels[i].close_out || c.ended { return }
+    let m = message(MSG_WINDOW)
+    m.push_u32_be(c.channels[i].peer)
+    m.push_u32_be(c.channels[i].owed)
+    c.channels[i].room_in += c.channels[i].owed
+    c.channels[i].owed = 0
+    c.emit(m.view_of())
+}
+
+/// Takes bytes the socket received.
+pub fn Conn.receive(mut c: Conn, bytes: [u8]) {
+    if c.ended { return }
+    c.input.push_bytes(bytes)
+    c.pump()
+}
+
+/// The transport ended without an SSH disconnect.
+pub fn Conn.lost(mut c: Conn) {
+    if c.paused { c.gone = true } else if !c.ended { c.finish("the peer closed the connection", true) }
+}
+
+/// Ends the connection in an orderly way. In the middle of a key exchange it first finishes that, to send what waits for it: go on
+/// until `Ended`.
+pub fn Conn.close(mut c: Conn) {
+    if c.ended { return }
+    if c.kexing && !c.held.is_empty() {
+        c.closing = true
+        return
+    }
+    c.goodbye(11, "")
+    c.finish("closed", false)
+}
+
+/// Erases the secrets. The connection cannot be used afterwards.
+pub fn Conn.wipe(mut c: Conn) {
+    c.ended = true
+    c.read.wipe()
+    c.write.wipe()
+    std.mem.volatile_zero(mut c.rand.key)
+    if c.shared.len() > 0 { std.mem.volatile_zero_slice(mut c.shared) }
+    c.secret = .None
+    c.keys.clear()
+    c.password = .None
+}
+
+priv fn Conn.goodbye(mut c: Conn, code: u32, why: str) {
+    let m = message(MSG_DISCONNECT)
+    m.push_u32_be(code)
+    put_bytes(mut m, why)
+    put_bytes(mut m, "")
+    // Goes out even in the middle of a key exchange.
+    c.write.seal(m.view_of(), mut c.out)
+}
+
+priv fn Conn.finish(mut c: Conn, why: str, failed: bool) {
+    c.ended = true
+    c.events.push_back(Event.Ended { why: why.clone(), failed })
+}
+
+/// The beginning of a text from the peer.
+priv fn clip(text: [u8]) -> str { std.text.from_utf8_lossy(text[0..std.num.min(text.len, 200)]) }
+
+priv fn message(kind: u8) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    m.push_byte(kind)
+    m
+}
+
+/// Sends a message now, or after the key exchange.
+priv fn Conn.emit(mut c: Conn, msg: [u8]) {
+    if c.kexing {
+        c.held.push(std.slice.to_vec(msg))
+        return
+    }
+    c.write.seal(msg, mut c.out)
+    if c.keys_are_old() { c.start_kex() }
+}
+
+/// Until the peer's NEWKEYS arrives the old keys are still counted, and another exchange may not begin.
+priv fn Conn.keys_are_old(c: Conn) -> bool { !c.kexing && !c.peer_kexing && (c.write.used >= c.rekey_bytes || c.read.used >= c.rekey_bytes) }
+
+priv fn Conn.pump(mut c: Conn) {
+    let at: u64 = 0
+    c.paused = false
+    try {
+        while !c.ended && c.waits is .No {
+            if c.events.len() >= MAX_EVENTS {
+                c.paused = true
+                break
+            }
+            if c.peer_version.is_empty() {
+                let end = std.bytes.find_byte(c.input.view_of(), at, c.input.len(), '\n')
+                // Without this a damaged version would leave both sides waiting for the other's.
+                if std.bytes.find_byte(c.input.view_of(), at, end, 0) != end { fail Broken { code: 2, why: "no SSH version" } }
+                if end == c.input.len() {
+                    if c.greeting + end - at > MAX_GREETING { fail Broken { code: 2, why: "no SSH version" } }
+                    break
+                }
+                let cut = if end > at && c.input.byte(end - 1) == '\r' { end - 1 } else { end }
+                let line = std.slice.to_vec(c.input.view_of()[at..cut])
+                c.greeting += end + 1 - at
+                at = end + 1
+                c.version(line)?
+                continue
+            }
+            let took = c.read.open(c.input.view_of()[at..c.input.len()], mut c.plain) catch {
+                BadPacket { .. } => fail Broken { code: 5, why: "a damaged packet" }
+            }
+            let .Some(n) = took else { break }
+            at += n
+            let msg = std.mem.replace<std.bytes.Bytes>(mut c.plain, std.bytes.Bytes.new())
+            c.on_message(msg.view_of())?
+            c.packets_in += 1
+            if c.out.len() > 8 * FULL || c.held.len() > 65_536 { fail Broken { code: 11, why: "the peer asks and does not read the answers" } }
+            c.plain = msg
+            if !c.ended && c.waits is .No && c.keys_are_old() { c.start_kex() }
+        }
+        if !c.ended && c.input.len() - at > MAX_WAITING { fail Broken { code: 2, why: "too much input waits for answers" } }
+    } catch {
+        Broken { code, why, note } => {
+            c.goodbye(code, why)
+            c.finish("$why$note", true)
+        }
+        BadMessage { .. } => {
+            c.goodbye(2, "a damaged message")
+            c.finish("a damaged message", true)
+        }
+    }
+    c.input.consume(at)
+}
+
+priv fn Conn.version(mut c: Conn, line: [u8]) fails { Broken } {
+    if starts(line, "SSH-2.0-") || starts(line, "SSH-1.99-") {
+        c.peer_version = std.slice.to_vec(line)
+        return
+    }
+    // Only a server may talk before its version.
+    if !c.client || starts(line, "SSH-") || c.greeting > MAX_GREETING { fail Broken { code: 8, why: "not SSH 2.0" } }
+}
+
+priv fn starts(line: [u8], with: [u8]) -> bool { line.len >= with.len && std.bytes.eq(line[0..with.len], with) }
+
+priv fn Conn.on_message(mut c: Conn, msg: [u8]) fails { Broken, BadMessage } {
+    let kind = msg[0]
+    let first = c.read.guarding is .Nothing
+    if c.peer_kexing && first && c.strict && !(kind == MSG_DISCONNECT || kind == MSG_NEWKEYS || kind == MSG_KEX_HELLO || kind == MSG_KEX_REPLY) {
+        fail Broken { code: 3, why: "a message in the middle of the first key exchange" }
+    }
+    if !is_known(kind) {
+        // One of the few messages allowed in the middle of a key exchange, so it does not wait.
+        let m = message(MSG_UNIMPLEMENTED)
+        m.push_u32_be(c.read.seq.wrapping_sub(1))
+        c.write.seal(m.view_of(), mut c.out)
+        return
+    }
+    match kind {
+        MSG_DISCONNECT => {
+            let r = reader(msg, 1)
+            let code = r.u32(msg)?
+            let why = r.text(msg)?
+            c.finish(if why == "" { "the peer disconnected" } else { why }, code != 11)
+        }
+        MSG_IGNORE | MSG_UNIMPLEMENTED | MSG_DEBUG | MSG_EXT_INFO => ()
+        MSG_KEXINIT => c.on_offer(msg)?
+        MSG_KEX_HELLO | MSG_KEX_REPLY => {
+            if !c.peer_kexing || c.kex == "" { fail Broken { code: 3, why: "an unexpected key exchange message" } }
+            if c.skip_guess {
+                // The guess is good only when both sides like the same algorithms best, whatever they agree on (RFC 4253 §7).
+    c.skip_guess = false
+                return
+            }
+            if (kind == MSG_KEX_REPLY) != c.client { fail Broken { code: 3, why: "an unexpected key exchange message" } }
+            if c.client { c.on_reply(msg)? } else { c.on_hello(msg)? }
+        }
+        MSG_NEWKEYS => c.on_new_keys(msg)?
+        _ => {
+            if first || c.peer_kexing { fail Broken { code: 2, why: "a message in the middle of a key exchange" } }
+            if kind < 80 { c.on_auth(kind, msg)?; return }
+            if !c.authed { fail Broken { code: 2, why: "a message before login" } }
+            c.on_channel_message(kind, msg)?
+        }
+    }
+}
+
+priv fn is_known(kind: u8) -> bool {
+    kind >= MSG_DISCONNECT && kind <= MSG_EXT_INFO || kind == MSG_KEXINIT || kind == MSG_NEWKEYS || kind == MSG_KEX_HELLO || kind == MSG_KEX_REPLY
+        || kind >= MSG_AUTH_REQUEST && kind <= MSG_AUTH_BANNER || kind == MSG_AUTH_KEY_OK || kind >= MSG_GLOBAL_REQUEST && kind <= MSG_REQUEST_FAILURE
+        || kind >= MSG_OPEN && kind <= MSG_FAILED
+}
+
+// Key exchange.
+
+/// Changes the keys now. Data sent meanwhile waits.
+pub fn Conn.rekey(mut c: Conn) { if !c.kexing && !c.peer_kexing && !c.ended && c.session is .Some(_) { c.start_kex() } }
+
+priv fn Conn.start_kex(mut c: Conn) {
+    let kexes = c.kexes.clone()
+    if c.client { kexes.push("ext-info-c") }
+    // Only the first KEXINIT may turn the strict mode on (OpenSSH, PROTOCOL §1.10).
+    if c.session is .None { kexes.push((if c.client { STRICT_CLIENT } else { STRICT_SERVER }).clone()) }
+    c.my_offer = write_offer(c.rand.next(), kexes, c.host_algorithms(), c.ciphers)
+    c.write.seal(c.my_offer, mut c.out)
+    c.kexing = true
+    c.kex = ""
+}
+
+priv fn Conn.host_algorithms(c: Conn) -> Vec<str> { c.host_kinds.clone() }
+
+priv fn Conn.on_offer(mut c: Conn, msg: [u8]) fails { Broken, BadMessage } {
+    if c.peer_kexing { fail Broken { code: 3, why: "a second KEXINIT" } }
+    let theirs = read_offer(msg)?
+    if c.session is .None {
+        c.strict = theirs.kex.contains(if c.client { STRICT_SERVER } else { STRICT_CLIENT })
+        if c.strict && c.packets_in != 0 { fail Broken { code: 3, why: "a message before KEXINIT" } }
+        c.ext_info = !c.client && theirs.kex.contains("ext-info-c")
+    }
+    if !c.kexing { c.start_kex() }
+    c.peer_kexing = true
+    c.peer_offer = std.slice.to_vec(msg)
+    let mine = c.host_algorithms()
+    let kex = if c.client { agree(c.kexes, theirs.kex) } else { agree(theirs.kex, c.kexes) }
+    let host = if c.client { agree(mine, theirs.host) } else { agree(theirs.host, mine) }
+    let up = if c.client { agree(c.ciphers, theirs.to_server) } else { agree(theirs.to_server, c.ciphers) }
+    let down = if c.client { agree(c.ciphers, theirs.to_client) } else { agree(theirs.to_client, c.ciphers) }
+    let .Some(k) = kex else { fail Broken { code: 3, why: "no common key exchange method" } }
+    let .Some(h) = host else { fail Broken { code: 3, why: "no common host key algorithm" } }
+    let .Some(u) = up else { fail Broken { code: 3, why: "no common cipher" } }
+    let .Some(d) = down else { fail Broken { code: 3, why: "no common cipher" } }
+    // The guess is good only when both sides like the same algorithms best, whatever they agree on (RFC 4253 §7).
+    c.skip_guess = theirs.follows && (theirs.kex[0] != c.kexes[0] || theirs.host[0] != mine[0])
+    c.kex = k
+    c.host_alg = h
+    c.cipher_out = if c.client { u.clone() } else { d.clone() }
+    c.cipher_in = if c.client { d } else { u }
+    let secret = kex_secret(c.kex, mut c.rand)
+    if c.client {
+        let m = message(MSG_KEX_HELLO)
+        put_bytes(mut m, secret.hello())
+        c.write.seal(m.view_of(), mut c.out)
+    }
+    c.secret = .Some(secret)
+}
+
+/// The exchange hash (RFC 4253 §8).
+priv fn Conn.exchange_hash(c: Conn, host_blob: [u8], hello: [u8], reply: [u8], shared: [u8]) -> [u8; 32] {
+    let b = std.bytes.Bytes.new()
+    if c.client { put_bytes(mut b, SOFTWARE) } else { put_bytes(mut b, c.peer_version) }
+    if c.client { put_bytes(mut b, c.peer_version) } else { put_bytes(mut b, SOFTWARE) }
+    put_bytes(mut b, if c.client { c.my_offer } else { c.peer_offer })
+    put_bytes(mut b, if c.client { c.peer_offer } else { c.my_offer })
+    put_bytes(mut b, host_blob)
+    put_bytes(mut b, hello)
+    put_bytes(mut b, reply)
+    b.push_bytes(shared)
+    let out = std.crypto.sha256(b.view_of())
+    b.zeroize()
+    out
+}
+
+/// Server: the client's public value came.
+priv fn Conn.on_hello(mut c: Conn, msg: [u8]) fails { Broken, BadMessage } {
+    let r = reader(msg, 1)
+    let hello = r.bytes(msg)?
+    let .Some(secret) = std.mem.replace<Option<KexSecret>>(mut c.secret, .None) else { fail Broken { code: 3, why: "a second key exchange message" } }
+    let (public, shared) = secret.answer(hello)?
+    secret.wipe()
+    let at: u64 = 0
+    while c.keys[at].public().kind() != c.host_alg { at += 1 }
+    let blob = c.keys[at].public().encode()
+    c.hash = c.exchange_hash(blob, hello, public, shared)
+    c.shared = shared
+    let m = message(MSG_KEX_REPLY)
+    put_bytes(mut m, blob)
+    put_bytes(mut m, public)
+    put_bytes(mut m, c.keys[at].sign(c.hash))
+    c.write.seal(m.view_of(), mut c.out)
+    c.send_new_keys()
+}
+
+/// Client: the server's public value, its key and its signature came.
+priv fn Conn.on_reply(mut c: Conn, msg: [u8]) fails { Broken, BadMessage } {
+    let r = reader(msg, 1)
+    let blob = r.bytes(msg)?
+    let public = r.bytes(msg)?
+    let signature = r.bytes(msg)?
+    let .Some(secret) = std.mem.replace<Option<KexSecret>>(mut c.secret, .None) else { fail Broken { code: 3, why: "a second key exchange message" } }
+    let shared = secret.accept(public)?
+    let hash = c.exchange_hash(blob, secret.hello(), public, shared)
+    secret.wipe()
+    c.hash = hash
+    c.shared = shared
+    let key = PublicKey.decode(blob) catch { KeyError.Malformed | KeyError.Encrypted | KeyError.Unsupported => fail Broken { code: 9, why: "a bad host key" } }
+    if !key.algorithms().contains(c.host_alg) || !key.verify(c.host_alg, c.hash, signature) {
+        fail Broken { code: 9, why: "the server did not prove its host key" }
+    }
+    if c.host_key is .Some(before) {
+        if before != key { fail Broken { code: 9, why: "the host key changed during the connection" } }
+        c.send_new_keys()
+        return
+    }
+    c.host_key = .Some(key.clone())
+    c.waits = .Trust
+    c.events.push_back(Event.HostKey { key })
+}
+
+/// Client: answers `HostKey`. After `false` the connection ends and nothing secret was sent.
+pub fn Conn.trust(mut c: Conn, yes: bool) {
+    if !(c.waits is .Trust) || c.ended { return }
+    c.waits = .No
+    if !yes {
+        c.goodbye(9, "the host key is not trusted")
+        c.finish("the host key is not trusted", true)
+        return
+    }
+    c.send_new_keys()
+    let m = message(MSG_SERVICE_REQUEST)
+    put_bytes(mut m, "ssh-userauth")
+    c.emit(m.view_of())
+    c.pump()
+}
+
+priv fn Conn.half_keys(c: Conn, name: str, to_server: bool) -> (Vec<u8>, Vec<u8>) {
+    let session = c.session ?? c.hash
+    let (key, iv) = cipher_sizes(name)
+    (derive(c.shared, c.hash, if to_server { 'C' } else { 'D' }, session, key), derive(c.shared, c.hash, if to_server { 'A' } else { 'B' }, session, iv))
+}
+
+priv fn Conn.send_new_keys(mut c: Conn) {
+    let first = c.session is .None
+    if first { c.session = .Some(c.hash) }
+    c.write.seal([MSG_NEWKEYS], mut c.out)
+    let (key, iv) = c.half_keys(c.cipher_out, c.client)
+    c.write.rekey(c.cipher_out, key, iv)
+    std.mem.volatile_zero_slice(mut key)
+    if c.strict { c.write.seq = 0 }
+    c.kexing = false
+    if first && c.ext_info {
+        let m = message(MSG_EXT_INFO)
+        m.push_u32_be(1)
+        put_bytes(mut m, "server-sig-algs")
+        put_bytes(mut m, SIG_ALGORITHMS)
+        c.write.seal(m.view_of(), mut c.out)
+    }
+    for m in std.mem.replace<Vec<Vec<u8>>>(mut c.held, []) { c.write.seal(m, mut c.out) }
+    if c.closing { c.close() }
+}
+
+priv fn Conn.on_new_keys(mut c: Conn, msg: [u8]) fails { Broken } {
+    // This side's NEWKEYS always goes first: its keys exist as soon as the exchange hash does.
+    if !c.peer_kexing || c.kexing || c.shared.is_empty() || msg.len != 1 { fail Broken { code: 3, why: "an unexpected NEWKEYS" } }
+    let again = c.read.guarding != .Nothing
+    let (key, iv) = c.half_keys(c.cipher_in, !c.client)
+    c.read.rekey(c.cipher_in, key, iv)
+    std.mem.volatile_zero_slice(mut key)
+    std.mem.volatile_zero_slice(mut c.shared)
+    c.shared = []
+    if c.strict { c.read.seq = 0 }
+    c.peer_kexing = false
+    if again { c.events.push_back(.Rekeyed) }
+}
+
+// Login.
+
+priv fn Conn.on_auth(mut c: Conn, kind: u8, msg: [u8]) fails { Broken, BadMessage } {
+    let r = reader(msg, 1)
+    match kind {
+        MSG_SERVICE_REQUEST if !c.client => {
+            if r.text(msg)? != "ssh-userauth" { fail Broken { code: 7, why: "an unknown service" } }
+            c.service = true
+            let m = message(MSG_SERVICE_ACCEPT)
+            put_bytes(mut m, "ssh-userauth")
+            c.emit(m.view_of())
+        }
+        MSG_AUTH_REQUEST if !c.client && c.service => if !c.authed { c.on_auth_request(msg)? }
+        MSG_SERVICE_ACCEPT if c.client && c.trying is .Start => c.try_next(["publickey", "password"])?
+        MSG_AUTH_BANNER if c.client => c.events.push_back(Event.Banner { text: r.text(msg)? })
+        MSG_AUTH_FAILURE if c.client && !c.authed && !(c.trying is .Start) => c.try_next(r.names(msg)?)?
+        MSG_AUTH_SUCCESS if c.client && !c.authed && !(c.trying is .Start) => {
+            c.authed = true
+            c.password = .None
+            c.keys.clear()
+            c.events.push_back(.Ready)
+        }
+        _ => fail Broken { code: 2, why: "an unexpected message" }
+    }
+}
+
+/// Client: tries the next key, then the password.
+priv fn Conn.try_next(mut c: Conn, methods: Vec<str>) fails { Broken } {
+    let next: u64 = match c.trying { .Start => 0, .Key { at } => at + 1, _ => c.keys.len() }
+    let done = c.trying is .Password || c.trying is .Over
+    if !done && next < c.keys.len() && methods.contains("publickey") {
+        c.trying = .Key { at: next }
+        let key = c.keys[next].public()
+        let m = auth_request(c.user, "publickey")
+        put_flag(mut m, true)
+        put_bytes(mut m, key.kind())
+        put_bytes(mut m, key.encode())
+        let signature = c.keys[next].sign(signed_login(c.session ?? [0; 32], m.view_of()))
+        put_bytes(mut m, signature)
+        c.emit(m.view_of())
+        return
+    }
+    if !done && c.password is .Some(password) && methods.contains("password") {
+        c.trying = .Password
+        let m = auth_request(c.user, "password")
+        put_flag(mut m, false)
+        put_bytes(mut m, password)
+        c.emit(m.view_of())
+        return
+    }
+    c.trying = .Over
+    fail Broken { code: 14, why: "login refused", note: "; the server accepts: ${clip(std.text.join(methods, ", "))}" }
+}
+
+priv fn auth_request(user: str, method: str) -> std.bytes.Bytes {
+    let m = message(MSG_AUTH_REQUEST)
+    put_bytes(mut m, user)
+    put_bytes(mut m, "ssh-connection")
+    put_bytes(mut m, method)
+    m
+}
+
+/// What a key signs to log in (RFC 4252 §7).
+priv fn signed_login(session: [u8; 32], request: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_bytes(mut b, session)
+    b.push_bytes(request)
+    b.into_vec()
+}
+
+priv fn Conn.on_auth_request(mut c: Conn, msg: [u8]) fails { Broken, BadMessage } {
+    c.tries += 1
+    if c.tries > MAX_AUTH_TRIES { fail Broken { code: 14, why: "too many login attempts" } }
+    let r = reader(msg, 1)
+    let user = r.text(msg)?
+    if r.text(msg)? != "ssh-connection" { fail Broken { code: 7, why: "an unknown service" } }
+    let method = r.text(msg)?
+    if method == "password" && c.passwords {
+        // A request to change the password at the same time is not supported.
+        if r.flag(msg)? { c.refuse_login(); return }
+        let password = r.text(msg)?
+        c.ask = .Some(AuthAsk { proved: true, algorithm: "", blob: [], user: user.clone() })
+        c.waits = .Allow
+        c.events.push_back(Event.AuthPassword { user, password })
+        return
+    }
+    if method != "publickey" { c.refuse_login(); return }
+    let proved = r.flag(msg)?
+    let algorithm = r.text(msg)?
+    let blob = r.bytes(msg)?
+    let key = PublicKey.decode(blob) catch { KeyError.Malformed | KeyError.Encrypted | KeyError.Unsupported => { c.refuse_login(); return } }
+    if !key.algorithms().contains(algorithm) { c.refuse_login(); return }
+    if proved {
+        let upto = msg.len - r.left()
+        let signature = r.bytes(msg)?
+        if !key.verify(algorithm, signed_login(c.session ?? [0; 32], msg[0..upto]), signature) { c.refuse_login(); return }
+    }
+    c.ask = .Some(AuthAsk { proved, algorithm, blob, user: user.clone() })
+    c.waits = .Allow
+    c.events.push_back(Event.AuthKey { user, key, proved })
+}
+
+priv fn Conn.refuse_login(mut c: Conn) {
+    let m = message(MSG_AUTH_FAILURE)
+    put_bytes(mut m, if c.passwords { "publickey,password" } else { "publickey" })
+    put_flag(mut m, false)
+    c.emit(m.view_of())
+}
+
+/// Server: answers `AuthKey` and `AuthPassword`.
+pub fn Conn.allow(mut c: Conn, yes: bool) {
+    if !(c.waits is .Allow) || c.ended { return }
+    c.waits = .No
+    let .Some(ask) = std.mem.replace<Option<AuthAsk>>(mut c.ask, .None) else { return }
+    if !yes {
+        c.refuse_login()
+    } else if ask.proved {
+        c.authed = true
+        c.user = ask.user
+        c.emit([MSG_AUTH_SUCCESS])
+        c.events.push_back(.Ready)
+    } else {
+        // The key would do: now the client must sign.
+        c.tries -= 1
+        let m = message(MSG_AUTH_KEY_OK)
+        put_bytes(mut m, ask.algorithm)
+        put_bytes(mut m, ask.blob)
+        c.emit(m.view_of())
+    }
+    c.pump()
+}
+
+/// The name the user logged in with.
+pub fn Conn.user(c: Conn) -> str { c.user.clone() }
+
+// Channels.
+
+priv fn Conn.find(c: Conn, id: u32) -> Option<u64> { for i in 0..c.channels.len() { if c.channels[i].id == id { break .Some(i) } } else { .None } }
+
+priv fn Conn.new_channel(mut c: Conn) -> u64 {
+    c.channels.push(Channel { id: c.next_id, peer: 0, open: false, room_in: WINDOW, owed: 0, room_out: 0, chunk_out: 0, asks: std.VecDeque.new<bool>() })
+    c.next_id += 1
+    c.channels.len() - 1
+}
+
+/// Client: asks for a session channel. Wait for `Opened` before using it.
+pub fn Conn.open(mut c: Conn) -> u32 {
+    // The numbers are never used twice.
+    if c.next_id == std.u32.MAX {
+        c.events.push_back(Event.Refused { channel: c.next_id })
+        return c.next_id
+    }
+    let i = c.new_channel()
+    let m = message(MSG_OPEN)
+    put_bytes(mut m, "session")
+    m.push_u32_be(c.channels[i].id)
+    m.push_u32_be(WINDOW)
+    m.push_u32_be(CHUNK)
+    c.emit(m.view_of())
+    c.channels[i].id
+}
+
+/// Client: a request on an open channel. `Env` gets no answer; the others get `Answered`.
+pub fn Conn.request(mut c: Conn, channel: u32, ask: Ask) -> bool {
+    let .Some(i) = c.usable(channel) else { return false }
+    let m = message(MSG_REQUEST)
+    m.push_u32_be(c.channels[i].peer)
+    match ask {
+        .Exec { command } => {
+            put_bytes(mut m, "exec")
+            put_flag(mut m, true)
+            put_bytes(mut m, command)
+        }
+        .Shell => {
+            put_bytes(mut m, "shell")
+            put_flag(mut m, true)
+        }
+        .Subsystem { name } => {
+            put_bytes(mut m, "subsystem")
+            put_flag(mut m, true)
+            put_bytes(mut m, name)
+        }
+        .Env { name, value } => {
+            put_bytes(mut m, "env")
+            put_flag(mut m, false)
+            put_bytes(mut m, name)
+            put_bytes(mut m, value)
+        }
+        .Pty { term, columns, rows } => {
+            put_bytes(mut m, "pty-req")
+            put_flag(mut m, true)
+            put_bytes(mut m, term)
+            for n in [columns, rows, 0u32, 0u32] { m.push_u32_be(n) }
+            put_bytes(mut m, [0])
+        }
+        .Resize { columns, rows } => {
+            put_bytes(mut m, "window-change")
+            put_flag(mut m, false)
+            for n in [columns, rows, 0u32, 0u32] { m.push_u32_be(n) }
+        }
+        .Signal { name } => {
+            put_bytes(mut m, "signal")
+            put_flag(mut m, false)
+            put_bytes(mut m, name)
+        }
+    }
+    if m.len() >= MAX_PACKET { return false }
+    c.emit(m.view_of())
+    true
+}
+
+priv fn Conn.usable(c: Conn, channel: u32) -> Option<u64> {
+    let .Some(i) = c.find(channel) else { return .None }
+    if c.ended || !c.channels[i].open || c.channels[i].close_out { .None } else { .Some(i) }
+}
+
+/// Server: answers the oldest unanswered `Asked` of this channel.
+pub fn Conn.answer(mut c: Conn, channel: u32, ok: bool) {
+    let .Some(i) = c.usable(channel) else { return }
+    if !(c.channels[i].asks.pop_front() ?? false) { return }
+    c.short(if ok { MSG_DONE } else { MSG_FAILED }, i)
+}
+
+priv fn Conn.short(mut c: Conn, kind: u8, i: u64) {
+    let m = message(kind)
+    m.push_u32_be(c.channels[i].peer)
+    c.emit(m.view_of())
+}
+
+/// How many bytes `send` would take now.
+pub fn Conn.room(c: Conn, channel: u32) -> u64 {
+    let .Some(i) = c.usable(channel) else { return 0 }
+    if c.kexing || c.channels[i].eof_out || c.out.len() >= FULL { 0 } else { c.channels[i].room_out.to_u64() }
+}
+
+/// Sends as much of `data` as the peer's window and the output buffer allow; answers how much. Call again with the rest after
+/// more input came or output went out.
+pub fn Conn.send(mut c: Conn, channel: u32, data: [u8]) -> u64 { c.send_as(channel, data, false) }
+
+/// The same for stderr.
+pub fn Conn.send_stderr(mut c: Conn, channel: u32, data: [u8]) -> u64 { c.send_as(channel, data, true) }
+
+priv fn Conn.send_as(mut c: Conn, channel: u32, data: [u8], stderr: bool) -> u64 {
+    let .Some(i) = c.usable(channel) else { return 0 }
+    let done: u64 = 0
+    while done < data.len {
+        let n = std.num.min(std.num.min(data.len - done, c.room(channel)), c.channels[i].chunk_out.to_u64())
+        if n == 0 { break }
+        let m = std.bytes.Bytes.with_capacity(n + 16)
+        m.push_byte(if stderr { MSG_MORE_DATA } else { MSG_DATA })
+        m.push_u32_be(c.channels[i].peer)
+        if stderr { m.push_u32_be(1) }
+        put_bytes(mut m, data[done..done + n])
+        c.channels[i].room_out -= n.to_u32()
+        c.emit(m.view_of())
+        done += n
+    }
+    done
+}
+
+/// Nothing more will be sent on this channel.
+pub fn Conn.eof(mut c: Conn, channel: u32) {
+    let .Some(i) = c.usable(channel) else { return }
+    if c.channels[i].eof_out { return }
+    c.channels[i].eof_out = true
+    c.short(MSG_EOF, i)
+}
+
+/// Server: reports the command's exit status. Close the channel afterwards.
+pub fn Conn.exit(mut c: Conn, channel: u32, code: u32) {
+    let .Some(i) = c.usable(channel) else { return }
+    let m = message(MSG_REQUEST)
+    m.push_u32_be(c.channels[i].peer)
+    put_bytes(mut m, "exit-status")
+    put_flag(mut m, false)
+    m.push_u32_be(code)
+    c.emit(m.view_of())
+}
+
+pub fn Conn.close_channel(mut c: Conn, channel: u32) {
+    let .Some(i) = c.usable(channel) else { return }
+    c.eof(channel)
+    c.channels[i].close_out = true
+    c.short(MSG_CLOSE, i)
+}
+
+priv fn Conn.on_channel_message(mut c: Conn, kind: u8, msg: [u8]) fails { Broken, BadMessage } {
+    let r = reader(msg, 1)
+    if kind == MSG_GLOBAL_REQUEST {
+        // Port forwarding and keep-alives: everything is refused, which is the right answer to a keep-alive too.
+        let _ = r.span(msg)?
+        if r.flag(msg)? { c.emit([MSG_REQUEST_FAILURE]) }
+        return
+    }
+    if kind == MSG_OPEN { c.on_open(msg)?; return }
+    // Answers to global requests, which are never sent here.
+    if kind < MSG_OPEN { return }
+    let id = r.u32(msg)?
+    let .Some(i) = c.find(id) else { fail Broken { code: 2, why: "a message for a channel that does not exist" } }
+    if c.channels[i].open == (kind == MSG_OPEN_DONE || kind == MSG_OPEN_FAILED) { fail Broken { code: 2, why: "an unexpected channel message" } }
+    match kind {
+        MSG_OPEN_DONE => {
+            c.channels[i].peer = r.u32(msg)?
+            c.channels[i].room_out = r.u32(msg)?
+            c.channels[i].chunk_out = std.num.min(r.u32(msg)?, CHUNK)
+            c.channels[i].open = true
+            c.events.push_back(Event.Opened { channel: id })
+        }
+        MSG_OPEN_FAILED => {
+            let _ = c.channels.swap_remove(i) catch { std.NotFound { .. } => return }
+            c.events.push_back(Event.Refused { channel: id })
+        }
+        MSG_WINDOW => {
+            let more = r.u32(msg)?
+            if c.channels[i].room_out > std.u32.MAX - more { fail Broken { code: 2, why: "a window over 2^32" } }
+            c.channels[i].room_out += more
+        }
+        MSG_DATA | MSG_MORE_DATA => {
+            let stderr = kind == MSG_MORE_DATA
+            let known = !stderr || r.u32(msg)? == 1
+            let bytes = r.bytes(msg)?
+            if bytes.len() > c.channels[i].room_in.to_u64() { fail Broken { code: 2, why: "more data than the window allows" } }
+            c.channels[i].room_in -= bytes.len().to_u32()
+            if c.channels[i].close_out { return }
+            if !known {
+                // Neither stdout nor stderr: nobody will use it.
+                c.consumed(id, bytes.len())
+                return
+            }
+            c.events.push_back(if stderr { Event.Stderr { channel: id, bytes } } else { Event.Data { channel: id, bytes } })
+        }
+        MSG_EOF => c.events.push_back(Event.Eof { channel: id })
+        MSG_CLOSE => {
+            c.close_channel(id)
+            let _ = c.channels.swap_remove(i) catch { std.NotFound { .. } => return }
+            c.events.push_back(Event.Closed { channel: id })
+        }
+        MSG_REQUEST => c.on_request(i, id, msg, r)?
+        _ => c.events.push_back(Event.Answered { channel: id, ok: kind == MSG_DONE })
+    }
+}
+
+priv fn Conn.on_open(mut c: Conn, msg: [u8]) fails { BadMessage } {
+    let r = reader(msg, 1)
+    let kind = r.text(msg)?
+    let peer = r.u32(msg)?
+    let room = r.u32(msg)?
+    let chunk = r.u32(msg)?
+    if c.client || kind != "session" || c.channels.len() >= MAX_CHANNELS || c.next_id == std.u32.MAX {
+        let m = message(MSG_OPEN_FAILED)
+        m.push_u32_be(peer)
+        m.push_u32_be(if kind == "session" { 1 } else { 3 })
+        put_bytes(mut m, "refused")
+        put_bytes(mut m, "")
+        c.emit(m.view_of())
+        return
+    }
+    let i = c.new_channel()
+    c.channels[i].peer = peer
+    c.channels[i].room_out = room
+    c.channels[i].chunk_out = std.num.min(chunk, CHUNK)
+    c.channels[i].open = true
+    let m = message(MSG_OPEN_DONE)
+    m.push_u32_be(peer)
+    m.push_u32_be(c.channels[i].id)
+    m.push_u32_be(WINDOW)
+    m.push_u32_be(CHUNK)
+    c.emit(m.view_of())
+    c.events.push_back(Event.Opened { channel: c.channels[i].id })
+}
+
+priv fn Conn.on_request(mut c: Conn, i: u64, id: u32, msg: [u8], move r: Reader) fails { BadMessage } {
+    let what = r.text(msg)?
+    let wants = r.flag(msg)?
+    if c.client {
+        match what {
+            "exit-status" => c.events.push_back(Event.Exit { channel: id, code: r.u32(msg)? })
+            "exit-signal" => c.events.push_back(Event.Killed { channel: id, signal: r.text(msg)? })
+            _ => if wants && !c.channels[i].close_out { c.short(MSG_FAILED, i) }
+        }
+        return
+    }
+    let ask: Option<Ask> = match what {
+        "exec" => .Some(Ask.Exec { command: r.text(msg)? })
+        "shell" => .Some(Ask.Shell)
+        "subsystem" => .Some(Ask.Subsystem { name: r.text(msg)? })
+        "env" => {
+            let name = r.text(msg)?
+            .Some(Ask.Env { name, value: r.text(msg)? })
+        }
+        "pty-req" => {
+            let term = r.text(msg)?
+            let columns = r.u32(msg)?
+            .Some(Ask.Pty { term, columns, rows: r.u32(msg)? })
+        }
+        "window-change" => {
+            let columns = r.u32(msg)?
+            .Some(Ask.Resize { columns, rows: r.u32(msg)? })
+        }
+        "signal" => .Some(Ask.Signal { name: r.text(msg)? })
+        _ => .None
+    }
+    let .Some(known) = ask else {
+        if !wants || c.channels[i].close_out { return }
+        // An answer out of turn would be taken for the answer to an earlier request.
+        c.channels[i].asks.push_back(true)
+        c.events.push_back(Event.Asked { channel: id, ask: Ask.Signal { name: "unknown request $what" } })
+        return
+    }
+    c.channels[i].asks.push_back(wants)
+    c.events.push_back(Event.Asked { channel: id, ask: known })
+}

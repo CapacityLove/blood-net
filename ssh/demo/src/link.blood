@@ -1,0 +1,80 @@
+/// A nonblocking socket and an `ssh.Conn` on it.
+namespace sshdemo
+
+const MS: u64 = 1_000_000
+
+/// Text from the other side for people to read: control characters could move the cursor or change the colors of the terminal.
+fn clean(text: str) -> str {
+    let raw: [u8] = text
+    let out: Vec<u8> = []
+    for i in 0..raw.len {
+        // U+0080 to U+009F are control characters too, written as C2 80 to C2 9F.
+        let second = i > 0 && raw[i - 1] == 0xc2 && raw[i] < 0xa0
+        if second { out.truncate(out.len() - 1) }
+        out.push(if raw[i] < 32 || raw[i] == 127 || second { '?' } else { raw[i] })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+struct Link {
+    fd: std.os.Fd,
+    token: u64,
+    conn: ssh.Conn,
+    wants_write: bool,
+    /// What was taken from the connection and not yet by the socket.
+    raw: std.bytes.Bytes,
+}
+
+fn seed() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, std.sys.Random.bytes(32)?)
+    out
+}
+
+fn link(mut poller: std.sys.Poller, token: u64, move fd: std.os.Fd, move conn: ssh.Conn) -> Link needs { std.sys.Net, std.sys.Poll } {
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: token }, std.sys.Interest.of(.Readable)) ?? ()
+    Link { fd, token, conn, wants_write: false, raw: std.bytes.Bytes.new() }
+}
+
+fn Link.shut(move l: Link, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let Link { fd, conn, .. } = move l
+    conn.wipe()
+    std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends what the socket takes.
+fn Link.flush(mut l: Link, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    let full = false
+    while !full {
+        if l.raw.is_empty() {
+            l.raw.push_bytes(l.conn.output())
+            let n = l.raw.len()
+            l.conn.sent(n)
+            if n == 0 { break }
+        }
+        let n = std.sys.Net.send_from(l.fd, l.raw, 0) catch { e => {
+            if !(e.kind is std.sys.IoKind.WouldBlock) {
+                l.raw.clear()
+                l.conn.lost()
+                return
+            }
+            full = true
+            0
+        } }
+        l.raw.consume(n)
+    }
+    if full == l.wants_write { return }
+    l.wants_write = full
+    let want = std.sys.Interest.of(.Readable)
+    if full { want = want.with(.Writable) }
+    std.sys.Poll.modify_fd(mut poller, l.fd.borrow(), std.sys.Token { raw: l.token }, want) ?? ()
+}
+
+/// Receives what the socket has. The caller takes the events.
+fn Link.pull(mut l: Link) needs { std.sys.Net } {
+    let into = std.bytes.Bytes.with_capacity(262_144)
+    let n = std.sys.Net.recv_upto(l.fd, mut into, 262_144) catch { e => if e.kind is std.sys.IoKind.WouldBlock { return } else { 0 } }
+    if n == 0 { l.conn.lost() } else { l.conn.receive(into.view_of()) }
+}

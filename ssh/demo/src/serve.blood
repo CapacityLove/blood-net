@@ -1,0 +1,313 @@
+/// The server: one user, commands through `/bin/sh`, files through SFTP. It runs everything as itself: a demonstration, not a
+/// replacement for sshd.
+namespace sshdemo
+
+struct Rules {
+    user: str
+    authorized: Vec<ssh.PublicKey>
+    password: Option<str>
+    host_keys: Vec<ssh.PrivateKey>
+    options: ssh.Options
+    /// How long a client may take to log in.
+    login_ns: u64
+}
+
+struct Child {
+    channel: u32,
+    io: std.sys.IoChild,
+    /// Data for stdin, and whether more may come.
+    input: std.bytes.Bytes,
+    more_input: bool,
+    stdin_open: bool,
+    output: std.bytes.Bytes,
+    errors: std.bytes.Bytes,
+    output_open: bool,
+    errors_open: bool,
+}
+
+struct Peer {
+    link: Link,
+    children: Vec<Child>,
+    disks: Vec<Disk>,
+    /// `NAME=value` for a channel's command.
+    env: Vec<(u32, str)>,
+    over: bool,
+    /// When it must have logged in.
+    deadline: u64,
+}
+
+const LISTENER: u64 = 0
+
+/// Connections that have not logged in, all together.
+const MAX_STRANGERS: u64 = 32
+
+/// Serves until killed, all connections on one thread.
+fn serve(port: u16, rules: Rules) needs { std.sys.Host } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable)) ?? ()
+    std.sys.Stdio.write_out("listening ${std.sys.Net.local_port(listener) ?? 0}\n") ?? ()
+    let peers = Vec.new_linear<Peer>()
+    let next: u64 = 1
+    let ready: Vec<std.sys.PollEvent> = []
+    // After a failed accept, usually for want of descriptors, the listener rests: it would stay ready all the time.
+    let resting: Option<u64> = .None
+    while true {
+        if resting is .Some(until) && until <= std.sys.Clock.now() {
+            resting = .None
+            std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable)) ?? ()
+        }
+        let busy = false
+        for i in 0..peers.len_linear() { if peers[i].children.len_linear() > 0 { busy = true } }
+        ready.clear()
+        // The pipes of the children are not in the poller, so they are looked at every millisecond.
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(if busy { MS } else { 1_000 * MS })) ?? 0
+        for ev in ready {
+            if ev.token.raw == LISTENER {
+                if !accept(listener, mut poller, mut peers, mut next, rules) {
+                    std.sys.Poll.deregister_fd(mut poller, listener.borrow()) ?? ()
+                    resting = .Some(std.sys.Clock.now() + 200 * MS)
+                }
+                continue
+            }
+            for i in 0..peers.len_linear() { if peers[i].link.token == ev.token.raw { peers[i].link.pull() } }
+        }
+        let i: u64 = 0
+        while i < peers.len_linear() {
+            peers[i].step(rules)
+            if !peers[i].link.conn.is_ready() && std.sys.Clock.now() >= peers[i].deadline { peers[i].over = true }
+            peers[i].link.flush(mut poller)
+            if !peers[i].over {
+                i += 1
+                continue
+            }
+            let gone = peers.swap_remove(i) catch { std.NotFound { .. } => break }
+            (move gone).shut(mut poller)
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    Vec.drain_with<Peer>(move peers) { move p => (move p).shut(mut poller) }
+}
+
+/// False when a connection waits and cannot be taken.
+priv fn accept(listener: std.os.Fd, mut poller: std.sys.Poller, mut peers: Vec<Peer>, mut next: u64, rules: Rules) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
+    while true {
+        let start = seed() catch { std.os.Errno { .. } => return false }
+        let fd = std.sys.Net.accept_nonblocking(listener) catch { e => return e.kind is std.sys.IoKind.WouldBlock }
+        let strangers: u64 = 0
+        for i in 0..peers.len_linear() { if !peers[i].link.conn.is_ready() { strangers += 1 } }
+        if strangers >= MAX_STRANGERS {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let config = ssh.ServerConfig { host_keys: rules.host_keys.clone(), passwords: rules.password is .Some(_), options: rules.options.clone() }
+        let l = link(mut poller, next, move fd, ssh.Conn.server(config, start))
+        next += 1
+        peers.push_linear(Peer { link: l, children: Vec.new_linear<Child>(), disks: Vec.new_linear<Disk>(), env: [], over: false, deadline: std.sys.Clock.now() + rules.login_ns })
+    }
+    true
+}
+
+priv fn Peer.shut(move p: Peer, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Fs } {
+    let Peer { link, children, disks, .. } = move p
+    (move link).shut(mut poller)
+    Vec.drain_with<Child>(move children) { move c => (move c).stop() }
+    Vec.drain_with<Disk>(move disks) { move d => (move d).shut() }
+}
+
+priv fn Child.stop(move c: Child) needs { std.sys.Process } {
+    let Child { io, .. } = move c
+    (move io).abort()
+}
+
+priv fn Rules.knows(r: Rules, user: str, key: ssh.PublicKey) -> bool {
+    if user != r.user { return false }
+    for k in r.authorized { if k == key { break true } } else { false }
+}
+
+/// Handles events and moves data between the connection, the commands and the files.
+priv fn Peer.step(mut p: Peer, rules: Rules) needs { std.sys.Host } {
+    while p.link.conn.poll() is .Some(e) {
+        match e {
+            .AuthKey { user, key, .. } => p.link.conn.allow(rules.knows(user, key))
+            .AuthPassword { user, password } => {
+                let right = std.crypto.ct_eq(std.crypto.sha256(password), std.crypto.sha256(rules.password ?? ""))
+                p.link.conn.allow(right && rules.password is .Some(_) && user == rules.user)
+            }
+            .Asked { channel, ask } => p.link.conn.answer(channel, p.on_ask(channel, ask))
+            .Data { channel, bytes } => {
+                // The window is given back when the command or the files took the data, so a slow one slows the client down.
+                let taken = false
+                for i in 0..p.children.len_linear() {
+                    if p.children[i].channel != channel { continue }
+                    p.children[i].input.push_bytes(bytes)
+                    taken = true
+                }
+                for i in 0..p.disks.len_linear() {
+                    if p.disks[i].channel != channel { continue }
+                    p.disks[i].sftp.receive(bytes)
+                    p.disks[i].held += bytes.len()
+                    taken = true
+                }
+                if !taken { p.link.conn.consumed(channel, bytes.len()) }
+            }
+            .Stderr { channel, bytes } => p.link.conn.consumed(channel, bytes.len())
+            .Eof { channel } => {
+                for i in 0..p.children.len_linear() { if p.children[i].channel == channel { p.children[i].more_input = false } }
+                for i in 0..p.disks.len_linear() { if p.disks[i].channel == channel { p.disks[i].ended = true } }
+            }
+            .Closed { channel } => p.drop_channel(channel)
+            .Ended { why, failed } => {
+                if failed { std.sys.Stdio.eprintln("ended: ${clean(why)}") }
+                p.over = true
+            }
+            _ => ()
+        }
+    }
+    if p.over { return }
+    let i: u64 = 0
+    while i < p.children.len_linear() {
+        if !p.feed(i) {
+            i += 1
+            continue
+        }
+        let c = p.children.swap_remove(i) catch { std.NotFound { .. } => break }
+        let Child { channel, io, .. } = move c
+        let code: u32 = try {
+            match (move io).close_exit()? { .Code { code } => code.to_u32(), .Signal { number } => 128 + number.to_u32(), .Unknown => 255 }
+        } catch { std.sys.IoError { .. } => 255 }
+        p.link.conn.exit(channel, code)
+        p.link.conn.close_channel(channel)
+    }
+    for i in 0..p.disks.len_linear() { p.serve_disk(i) }
+}
+
+priv fn Peer.drop_channel(mut p: Peer, channel: u32) needs { std.sys.Process, std.sys.Fs } {
+    p.env = [(v.0, v.1.clone()) for v in p.env if v.0 != channel]
+    for i in 0..p.children.len_linear() {
+        if p.children[i].channel != channel { continue }
+        let c = p.children.swap_remove(i) catch { std.NotFound { .. } => return }
+        (move c).stop()
+        return
+    }
+    for i in 0..p.disks.len_linear() {
+        if p.disks[i].channel != channel { continue }
+        let d = p.disks.swap_remove(i) catch { std.NotFound { .. } => return }
+        (move d).shut()
+        return
+    }
+}
+
+/// A channel runs one program (RFC 4254 §6.5).
+priv fn Peer.is_taken(p: Peer, channel: u32) -> bool {
+    for i in 0..p.children.len_linear() { if p.children[i].channel == channel { return true } }
+    for i in 0..p.disks.len_linear() { if p.disks[i].channel == channel { return true } }
+    false
+}
+
+priv fn Peer.on_ask(mut p: Peer, channel: u32, ask: ssh.Ask) -> bool needs { std.sys.Host } {
+    match ask {
+        .Exec { .. } | .Shell | .Subsystem { .. } if p.is_taken(channel) => false
+        .Exec { command } => p.spawn(channel, .Some(command.clone()))
+        .Shell => p.spawn(channel, .None)
+        .Subsystem { name } => {
+            if name != "sftp" { return false }
+            p.disks.push_linear(disk(channel))
+            true
+        }
+        // What sshd usually lets through.
+        .Env { name, value } => {
+            if name != "LANG" && !name.starts_with("LC_") || p.env.len() >= 64 { return false }
+            p.env.push((channel, "$name=$value"))
+            true
+        }
+        // There are no terminals here.
+        .Pty { .. } | .Resize { .. } | .Signal { .. } => false
+    }
+}
+
+priv fn Peer.spawn(mut p: Peer, channel: u32, command: Option<str>) -> bool needs { std.sys.Host } {
+    let cmd = std.sys.command("/bin/sh")
+    if command is .Some(c) {
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, c)
+    }
+    let env: Vec<str> = []
+    for v in std.os.environ_bytes() { if (try v.to_str()) is .Ok(text) && !text.starts_with("SSHDEMO_") { env.push(text) } }
+    for v in p.env { if v.0 == channel { env.push(v.1.clone()) } }
+    cmd.env = .Some(env)
+    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => return false }
+    p.children.push_linear(Child {
+        channel, io, input: std.bytes.Bytes.new(), more_input: true, stdin_open: true,
+        output: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new(), output_open: true, errors_open: true,
+    })
+    true
+}
+
+/// Moves what can be moved for one command. True when it has ended and everything was sent.
+priv fn Peer.feed(mut p: Peer, i: u64) -> bool needs { std.sys.Process } {
+    let channel = p.children[i].channel
+    while p.children[i].stdin_open && !p.children[i].input.is_empty() {
+        let n = p.children[i].io.write_some(p.children[i].input.view_of()) catch { e => {
+            // The command closed its stdin: the rest goes nowhere.
+            if !(e.kind is std.sys.IoKind.WouldBlock) { p.children[i].stdin_open = false }
+            break
+        } }
+        p.children[i].input.consume(n)
+        p.link.conn.consumed(channel, n)
+    }
+    if !p.children[i].stdin_open {
+        p.link.conn.consumed(channel, p.children[i].input.len())
+        p.children[i].input.clear()
+    }
+    if p.children[i].stdin_open && !p.children[i].more_input && p.children[i].input.is_empty() {
+        p.children[i].io.close_stdin()
+        p.children[i].stdin_open = false
+    }
+    for _ in 0..64 {
+        let moved = false
+        if p.children[i].output_open && p.children[i].output.is_empty() {
+            match (try p.children[i].io.read_stdout_within(mut p.children[i].output, 0)) {
+                .Ok(n) => if n == 0 { p.children[i].output_open = false } else { moved = true }
+                .Err(e) => if !(e.kind is std.sys.IoKind.TimedOut) { p.children[i].output_open = false }
+            }
+        }
+        if p.children[i].errors_open && p.children[i].errors.is_empty() {
+            match (try p.children[i].io.read_stderr_within(mut p.children[i].errors, 0)) {
+                .Ok(n) => if n == 0 { p.children[i].errors_open = false } else { moved = true }
+                .Err(e) => if !(e.kind is std.sys.IoKind.TimedOut) { p.children[i].errors_open = false }
+            }
+        }
+        let n = p.link.conn.send(channel, p.children[i].output.view_of())
+        p.children[i].output.consume(n)
+        let m = p.link.conn.send_stderr(channel, p.children[i].errors.view_of())
+        p.children[i].errors.consume(m)
+        if !moved || !p.children[i].output.is_empty() || !p.children[i].errors.is_empty() { break }
+    }
+    if p.children[i].output_open || p.children[i].errors_open || !p.children[i].output.is_empty() || !p.children[i].errors.is_empty() { return false }
+    let exit = p.children[i].io.try_wait() catch { std.sys.IoError { .. } => return true }
+    exit is .Some(_)
+}
+
+/// Answers SFTP requests while there is room for the answers.
+priv fn Peer.serve_disk(mut p: Peer, i: u64) needs { std.sys.Fs } {
+    let channel = p.disks[i].channel
+    while true {
+        let n = p.link.conn.send(channel, p.disks[i].sftp.output())
+        p.disks[i].sftp.sent(n)
+        if p.disks[i].sftp.output().len > 0 { return }
+        let more = p.disks[i].serve_one() catch { ssh.BadMessage { .. } => {
+            p.link.conn.close_channel(channel)
+            return
+        } }
+        let used = p.disks[i].held - p.disks[i].sftp.waiting()
+        p.link.conn.consumed(channel, used)
+        p.disks[i].held -= used
+        if !more { break }
+    }
+    if p.disks[i].ended {
+        p.link.conn.exit(channel, 0)
+        p.link.conn.close_channel(channel)
+    }
+}

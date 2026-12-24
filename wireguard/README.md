@@ -12,7 +12,7 @@ packets, or bring packets from somewhere else.
 ## Example
 
 ```blood
-Dep { name: "wireguard", source: .Git { url: "https://github.com/CapacityLove/blood-net", tag: "v0.1.0", path: "wireguard" } }
+Dep { name: "wireguard", source: .Git { url: "https://github.com/CapacityLove/blood-net", tag: "v0.3.0", path: "wireguard" } }
 ```
 
 ```blood
@@ -98,10 +98,8 @@ Everything else that is `pub` is shared between the package's files or used to c
 ./check.sh long    # also waits for the 120 s timers in real time
 ```
 
-It needs no root. The unit tests run two devices against a made-up clock: every timer, simultaneous starts (also over a slow path), a wrong clock, a burst of handshakes,
-padding, repeated messages,
-every single-bit change (except in
-`mac2`, which nobody reads unless busy) and every shortened version of real messages. Then `oracle` runs `wgdrive` against
+It needs no root. The unit tests run two devices against a made-up clock: every timer, simultaneous starts (also over a slow path), a wrong clock, a burst of
+handshakes, padding, repeated messages, every single-bit change (except in `mac2`, which nobody reads unless busy) and every shortened version of real messages. Then `oracle` runs `wgdrive` against
 `golang.zx2c4.com/wireguard` (version in `oracle/go.mod`), with each side starting the connection, through a UDP relay in the test:
 
 - key derivation and XChaCha20-Poly1305 against `golang.org/x/crypto`, 1000 random inputs each;

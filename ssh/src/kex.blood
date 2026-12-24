@@ -1,0 +1,153 @@
+/// Key exchange (RFC 4253 §7, RFC 8731, draft-ietf-sshm-mlkem-hybrid-kex): both sides agree on a method, exchange public
+/// values, and the server signs the hash of everything said so far.
+namespace ssh
+
+priv const KEX_HYBRID: str = "mlkem768x25519-sha256"
+priv const KEX_CURVE: str = "curve25519-sha256"
+priv const KEX_CURVE_OLD: str = "curve25519-sha256@libssh.org"
+
+priv const EK: u64 = 1184
+priv const CT: u64 = 1088
+
+/// Random bytes from one seed: every block replaces the key it was made with.
+struct Rand { priv key: [u8; 32] }
+
+fn Rand.next(mut r: Rand) -> [u8; 32] {
+    let block: [u8; 64] = [0; 64]
+    let nonce: [u8; 12] = [0; 12]
+    std.crypto.chacha20_block(r.key, 0, nonce, mut block)
+    let _ = std.slice.copy_bytes(mut r.key, block[0..32])
+    let out = vtls.array32(block[32..64])
+    std.mem.volatile_zero(mut block)
+    out
+}
+
+/// The algorithms of a KEXINIT that matter here.
+priv struct Offer {
+    priv kex: Vec<str>
+    priv host: Vec<str>
+    priv to_server: Vec<str>
+    priv to_client: Vec<str>
+    /// A guessed key exchange message follows (RFC 4253 §7).
+    priv follows: bool
+}
+
+priv fn read_offer(msg: [u8]) -> Offer fails { BadMessage } {
+    let r = reader(msg, 17)
+    let kex = r.names(msg)?
+    let host = r.names(msg)?
+    let to_server = r.names(msg)?
+    let to_client = r.names(msg)?
+    // MACs are part of these ciphers. Compression and languages are never used.
+    for _ in 0..6 { let _ = r.span(msg)? }
+    let follows = r.flag(msg)?
+    let _ = r.u32(msg)?
+    Offer { kex, host, to_server, to_client, follows }
+}
+
+priv fn write_offer(cookie: [u8], kex: Vec<str>, host: Vec<str>, ciphers: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(MSG_KEXINIT)
+    out.push_bytes(cookie[0..16])
+    put_bytes(mut out, std.text.join(kex, ","))
+    put_bytes(mut out, std.text.join(host, ","))
+    for _ in 0..2 { put_bytes(mut out, std.text.join(ciphers, ",")) }
+    // Named because the field may not be empty; an AEAD cipher does not use it.
+    for _ in 0..2 { put_bytes(mut out, "hmac-sha2-256") }
+    for _ in 0..2 { put_bytes(mut out, "none") }
+    for _ in 0..2 { put_bytes(mut out, "") }
+    out.push_byte(0)
+    out.push_u32_be(0)
+    out.into_vec()
+}
+
+/// The first of the client's names that the server has too (RFC 4253 §7.1).
+priv fn agree(client: Vec<str>, server: Vec<str>) -> Option<str> {
+    for name in client { if server.contains(name) { break .Some(name.clone()) } } else { .None }
+}
+
+/// This side's secret values of one exchange.
+struct KexSecret { priv hybrid: bool, priv scalar: [u8; 32], priv mlkem: [u8; 64] }
+
+priv fn kex_secret(method: str, mut rand: Rand) -> KexSecret {
+    let s = KexSecret { hybrid: method == KEX_HYBRID, scalar: rand.next(), mlkem: [0; 64] }
+    let _ = std.slice.copy_bytes(mut s.mlkem[0..32], rand.next())
+    let _ = std.slice.copy_bytes(mut s.mlkem[32..64], rand.next())
+    s
+}
+
+fn KexSecret.wipe(mut s: KexSecret) {
+    std.mem.volatile_zero(mut s.scalar)
+    std.mem.volatile_zero(mut s.mlkem)
+}
+
+/// The client's public value.
+fn KexSecret.hello(s: KexSecret) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if s.hybrid {
+        let ek: [u8; 1184] = [0; 1184]
+        vtls.mlkem768_public_into(s.mlkem, mut ek)
+        out.push_bytes(ek)
+    }
+    out.push_bytes(std.crypto.x25519_public(s.scalar))
+    out
+}
+
+/// The server's public value and the shared secret, encoded as the exchange hash takes it.
+fn KexSecret.answer(s: KexSecret, hello: [u8]) -> (Vec<u8>, Vec<u8>) fails { BadMessage } {
+    let head: u64 = if s.hybrid { EK } else { 0 }
+    if hello.len != head + 32 { fail BadMessage {} }
+    let public: Vec<u8> = []
+    let pq: [u8; 32] = [0; 32]
+    if s.hybrid {
+        let ct: [u8; 1088] = [0; 1088]
+        if !vtls.mlkem768_encaps_into(hello[0..EK], vtls.array32(s.mlkem[0..32]), mut ct, mut pq) { fail BadMessage {} }
+        public.push_bytes(ct)
+    }
+    public.push_bytes(std.crypto.x25519_public(s.scalar))
+    (public, s.shared(pq, vtls.array32(hello[head..head + 32]))?)
+}
+
+/// The client's side of the same.
+fn KexSecret.accept(s: KexSecret, reply: [u8]) -> Vec<u8> fails { BadMessage } {
+    let head: u64 = if s.hybrid { CT } else { 0 }
+    if reply.len != head + 32 { fail BadMessage {} }
+    let pq: [u8; 32] = [0; 32]
+    if s.hybrid { vtls.mlkem768_decaps_into(s.mlkem, reply[0..CT], mut pq) }
+    s.shared(pq, vtls.array32(reply[head..head + 32]))?
+}
+
+fn KexSecret.shared(s: KexSecret, pq: [u8; 32], peer: [u8; 32]) -> Vec<u8> fails { BadMessage } {
+    let dh = std.crypto.x25519_shared(s.scalar, peer) catch { std.crypto.X25519Error.LowOrderPoint => fail BadMessage {} }
+    let out = std.bytes.Bytes.new()
+    if s.hybrid {
+        let both = std.bytes.Bytes.new()
+        both.push_bytes(pq)
+        both.push_bytes(dh)
+        put_bytes(mut out, std.crypto.sha256(both.view_of()))
+        both.zeroize()
+    } else {
+        put_number(mut out, dh)
+    }
+    std.mem.volatile_zero(mut dh)
+    out.into_vec()
+}
+
+/// One key or IV of the six (RFC 4253 §7.2), `len` bytes long.
+priv fn derive(shared: [u8], hash: [u8; 32], letter: u8, session: [u8; 32], len: u64) -> Vec<u8> {
+    let h = std.crypto.Sha256.new()
+    h.update(shared)
+    h.update(hash)
+    h.update([letter])
+    h.update(session)
+    let out = std.slice.to_vec(h.finish())
+    while out.len() < len {
+        let more = std.crypto.Sha256.new()
+        more.update(shared)
+        more.update(hash)
+        more.update(out)
+        out.push_bytes(more.finish())
+    }
+    out.truncate(len)
+    out
+}
