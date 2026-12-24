@@ -174,7 +174,7 @@ fn Guest.route(mut g: Guest, stream: u64, fields: Vec<h3.Field>, pattern: Patter
         "/no" => g.link.http.respond(stream, [h3.field(":status", "403")], true)?
         "/wt" => g.link.http.accept_session(stream, [])?
         _ => {
-            let n = if path == "/big" { 3145728u64 } else { std.num.parse_u64(path[1..path.len()]) ?? std.u64.MAX }
+            let n = if path == "/big" { 3145728u64 } else { if path.starts_with("/") { std.num.parse_u64(path[1..path.len()]) ?? std.u64.MAX } else { std.u64.MAX } }
             if g.link.http.wants_session(stream) || n == std.u64.MAX { g.link.http.respond(stream, [h3.field(":status", "404")], true)?; return }
             ok.push(h3.field("content-length", "$n"))
             let alone = n == 0 || (h3.find_field(fields, ":method") ?? "") == "HEAD"

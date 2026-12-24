@@ -251,6 +251,8 @@ priv fn Link.write(mut l: Link, id: u64, bytes: [u8], fin: bool) {
     if fin { l.lanes[i].fin = true }
     let took: u64 = if l.lanes[i].open && l.lanes[i].out.is_empty() { l.quic.write(id, bytes) } else { 0 }
     if took < bytes.len { l.lanes[i].out.push_bytes(bytes[took..bytes.len]) }
+    // Acknowledgements for a peer that takes none of them would pile up on our control and QPACK streams.
+    if l.lanes[i].open && !quic.is_bidi(id) && id / 4 < 3 && l.lanes[i].out.len() > 262144 { l.http.fail_with(h3.EXCESSIVE_LOAD, "the peer does not read its control streams") }
     if l.lanes[i].open && l.lanes[i].out.is_empty() { l.finish(i) }
 }
 

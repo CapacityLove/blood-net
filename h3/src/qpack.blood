@@ -33,7 +33,7 @@ priv enum Halt { Short, Large, Bad }
 
 priv const ENTRY_COST: u64 = 32
 /// Sections sent and not yet acknowledged; past this the encoder uses the static table only.
-priv const SECTIONS_MAX: u64 = 1024
+priv const SECTIONS_MAX: u64 = 256
 
 // ---- integers and strings ----
 
@@ -82,6 +82,12 @@ priv fn push_text(mut out: std.bytes.Bytes, flags: u8, bits: u8, s: str) {
 
 /// `max` bounds the decoded text.
 priv fn read_text(b: [u8], mut at: u64, bits: u8, max: u64) -> str fails { Halt } {
+    let (text, _) = read_sized(b, mut at, bits, max)?
+    text
+}
+
+/// The text, and its size before bytes that are not UTF-8 grew: both sides have to count the table alike.
+priv fn read_sized(b: [u8], mut at: u64, bits: u8, max: u64) -> (str, u64) fails { Halt } {
     if at >= b.len { fail Halt.Short }
     let packed = b[at] & (1u8 << bits) != 0
     let n = read_int(b, mut at, bits)?
@@ -90,11 +96,11 @@ priv fn read_text(b: [u8], mut at: u64, bits: u8, max: u64) -> str fails { Halt 
     if b.len - at < n { fail Halt.Short }
     let raw = b[at..at + n]
     at += n
-    if !packed { return text_of(raw) }
+    if !packed { return (text_of(raw), n) }
     let out = std.bytes.Bytes.with_capacity(n * 8 / 5 + 1)
     if !huffman_decode(raw, mut out) { fail Halt.Bad }
     if out.len() > max { fail Halt.Large }
-    text_of(out.view_of())
+    (text_of(out.view_of()), out.len())
 }
 
 priv fn text_of(raw: [u8]) -> str {
@@ -110,7 +116,8 @@ priv fn text_of(raw: [u8]) -> str {
 
 // ---- the dynamic table ----
 
-priv struct Entry { priv name: str, priv value: str, priv refs: u64 = 0 }
+/// The sizes are those on the wire.
+priv struct Entry { priv name: str, priv value: str, priv name_size: u64, priv value_size: u64, priv refs: u64 = 0 }
 
 /// Entries by absolute index: `list[gone]` is the oldest one present, and `inserted` counts all that ever were.
 priv struct Table { priv list: Vec<Entry> = [], priv gone: u64 = 0, priv inserted: u64 = 0, priv size: u64 = 0, priv room: u64 = 0, priv max: u64 = 0 }
@@ -123,8 +130,8 @@ priv fn Table.at(t: Table, abs: u64) -> u64 { abs - t.oldest() + t.gone }
 
 priv fn Table.evict(mut t: Table) {
     let e = t.list[t.gone]
-    t.size -= entry_size(e.name, e.value)
-    t.list[t.gone] = Entry { name: "", value: "" }
+    t.size -= e.name_size + e.value_size + ENTRY_COST
+    t.list[t.gone] = Entry { name: "", value: "", name_size: 0, value_size: 0 }
     t.gone += 1
     if t.gone >= 64 && t.gone * 2 > t.list.len() {
         let rest: Vec<Entry> = []
@@ -136,10 +143,10 @@ priv fn Table.evict(mut t: Table) {
 
 priv fn entry_size(name: str, value: str) -> u64 { name.len + value.len + ENTRY_COST }
 
-priv fn Table.add(mut t: Table, move name: str, move value: str) {
-    t.size += entry_size(name, value)
+priv fn Table.add(mut t: Table, move e: Entry) {
+    t.size += e.name_size + e.value_size + ENTRY_COST
     t.inserted += 1
-    t.list.push(Entry { name, value })
+    t.list.push(e)
 }
 
 // ---- decoder ----
@@ -183,22 +190,24 @@ priv fn QpackDecoder.instruction(mut d: QpackDecoder, b: [u8], mut at: u64) fail
         while d.t.size > room { d.t.evict() }
         return
     }
-    let name = if x & 0x80 != 0 {
+    let (name, name_size) = if x & 0x80 != 0 {
         let i = read_int(b, mut at, 6)?
         if x & 0x40 != 0 {
             if i >= 99 { fail Halt.Bad }
-            STATIC_NAME[i].clone()
-        } else { d.t.list[d.relative(i)?].name.clone() }
+            (STATIC_NAME[i].clone(), STATIC_NAME[i].len)
+        } else {
+            let k = d.relative(i)?
+            (d.t.list[k].name.clone(), d.t.list[k].name_size)
+        }
     } else if x & 0x40 != 0 {
-        read_text(b, mut at, 5, d.t.room)?
+        read_sized(b, mut at, 5, d.t.room)?
     } else {
         let i = d.relative(read_int(b, mut at, 5)?)?
-        let (name, value) = (d.t.list[i].name.clone(), d.t.list[i].value.clone())
-        d.insert(name, value)?
+        d.insert(Entry { refs: 0, ..d.t.list[i].clone() })?
         return
     }
-    let value = read_text(b, mut at, 7, d.t.room)?
-    d.insert(name, value)?
+    let (value, value_size) = read_sized(b, mut at, 7, d.t.room)?
+    d.insert(Entry { name, value, name_size, value_size })?
 }
 
 /// The place in the list of the entry `i` insertions back.
@@ -207,11 +216,11 @@ priv fn QpackDecoder.relative(d: QpackDecoder, i: u64) -> u64 fails { Halt } {
     d.t.list.len() - 1 - i
 }
 
-priv fn QpackDecoder.insert(mut d: QpackDecoder, move name: str, move value: str) fails { Halt } {
-    let n = entry_size(name, value)
+priv fn QpackDecoder.insert(mut d: QpackDecoder, move e: Entry) fails { Halt } {
+    let n = e.name_size + e.value_size + ENTRY_COST
     if n > d.t.room { fail Halt.Bad }
     while d.t.size + n > d.t.room { d.t.evict() }
-    d.t.add(name, value)
+    d.t.add(e)
 }
 
 /// Decodes a field section. Nothing means that it refers to entries still to come: try again when [[QpackDecoder.ready]]
@@ -436,7 +445,7 @@ priv fn QpackEncoder.choose(mut e: QpackEncoder, f: Field, i: u64, may_wait: boo
         push_text(mut e.out, 0x40, 5, f.name)
         push_text(mut e.out, 0, 7, f.value)
     }
-    e.t.add(f.name.clone(), f.value.clone())
+    e.t.add(Entry { name: f.name.clone(), value: f.value.clone(), name_size: f.name.len, value_size: f.value.len })
     if may_wait { return .Dynamic { abs: e.t.inserted - 1 } }
     if plain is .NamedDynamic { abs } && !e.t.has(abs) { .Literal } else { plain }
 }
@@ -456,7 +465,7 @@ priv fn QpackEncoder.make_room(mut e: QpackEncoder, n: u64) -> bool {
     let abs = e.t.oldest()
     while free < n {
         if at == e.t.list.len() || e.t.list[at].refs > 0 || abs >= e.known { return false }
-        free += entry_size(e.t.list[at].name, e.t.list[at].value)
+        free += e.t.list[at].name_size + e.t.list[at].value_size + ENTRY_COST
         at += 1
         abs += 1
     }

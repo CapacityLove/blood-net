@@ -173,7 +173,7 @@ priv const WT_FIRST: u64 = 0x52e4a40fa8db
 priv const WT_LAST: u64 = 0x52e5ac983162
 
 /// Starts the connection: the actions open the control streams and send our settings.
-pub fn Conn.new(cfg: Config) -> Conn requires !cfg.webtransport || (cfg.datagrams && (cfg.connect || !cfg.server)) {
+pub fn Conn.new(cfg: Config) -> Conn requires (!cfg.webtransport || (cfg.datagrams && (cfg.connect || !cfg.server))) && cfg.max_fields <= 1073741824 && cfg.table <= 1073741824 && cfg.blocked <= 65536 {
     let first: u64 = if cfg.server { 3 } else { 2 }
     let c = Conn { cfg, enc: QpackEncoder.new(), dec: QpackDecoder.new(cfg.table), next_bidi: if first == 3 { 1 } else { 0 }, next_uni: first + 12, control: first }
     let b = std.bytes.Bytes.new()
@@ -606,6 +606,7 @@ priv fn Conn.read_settings(mut c: Conn, b: [u8]) {
         let v = read_varint(b, mut at) ?? { c.fail_with(FRAME_ERROR, "SETTINGS was cut short"); return }
         let twice = for s in seen { if s == id { break true } } else { false }
         let flag = id == SET_CONNECT || id == SET_DATAGRAM
+        if seen.len() == 256 { c.fail_with(EXCESSIVE_LOAD, "too many settings"); return }
         if twice || id >= 2 && id <= 5 || flag && v > 1 { c.fail_with(SETTINGS_ERROR, "a setting that is not allowed"); return }
         seen.push(id)
         match id {
@@ -823,11 +824,12 @@ pub fn Conn.trailers(mut c: Conn, stream: u64, fields: Vec<Field>) fails { Refus
     c.tidy(stream)
 }
 
-/// Aborts both halves. The code for a WebTransport stream is the application's, for others one of HTTP/3's.
+/// Aborts both halves. The code for a WebTransport stream is the application's and has 32 bits, for others one of
+/// HTTP/3's; larger ones are cut to the largest.
 pub fn Conn.cancel(mut c: Conn, stream: u64, code: u64) {
     if c.over { return }
     let i = c.find(stream) ?? return
-    let wire = if c.streams[i].kind is .Wt { .. } { wt_wire(code) } else { code }
+    let wire = if c.streams[i].kind is .Wt { .. } { wt_wire(std.num.min(code, 4294967295)) } else { std.num.min(code, VARINT_MAX) }
     c.abort(i, wire)
     c.tidy(stream)
 }

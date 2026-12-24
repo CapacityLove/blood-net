@@ -41,15 +41,28 @@ rnd = random.Random(1)
 NAMES = [b"user-agent", b"accept", b"x-trace", b"x-app", b"cookie", b"cache-control", b"content-type", b"server"]
 
 
-def fields():
+def fields(high=False):
     out = [(b":method", rnd.choice([b"GET", b"POST", b"PATCH"])), (b":scheme", b"https"), (b":authority", b"host%d.example" % rnd.randrange(5)), (b":path", b"/%d" % rnd.randrange(10**6))]
     for _ in range(rnd.randrange(12)):
         value = bytes(rnd.randrange(32, 127) for _ in range(rnd.randrange(60))) if rnd.random() < 0.3 else b"value %d" % rnd.randrange(8)
+        if high and rnd.random() < 0.3:
+            value = bytes(rnd.randrange(160, 256) for _ in range(rnd.randrange(1, 40)))
         out.append((rnd.choice(NAMES), value))
     return out
 
 
 ROUNDS = 400
+
+
+def seen(v):
+    """How the package shows a value: bytes that are not UTF-8 become Latin-1."""
+    try:
+        v.decode()
+        return v
+    except UnicodeDecodeError:
+        return v.decode("latin-1").encode()
+
+
 dynamic = 0
 
 # Our encoder, their decoder. Encoder stream bytes and acknowledgements arrive late, within what may block.
@@ -100,7 +113,7 @@ for table, blocked in [(0, 0), (220, 0), (4096, 0), (4096, 16), (65536, 100)]:
         if r == "blocked":
             return False
         assert r.startswith("fields "), r
-        assert unpack(r[7:]) == f, (r, f)
+        assert unpack(r[7:]) == [(n, seen(v)) for n, v in f], (r, f)
         return True
 
     def retry():
@@ -109,7 +122,7 @@ for table, blocked in [(0, 0), (220, 0), (4096, 0), (4096, 16), (65536, 100)]:
                 del waiting[s]
 
     for i in range(ROUNDS):
-        f = fields()
+        f = fields(high=True)
         e, b = enc.encode(4 * i, f)
         late += e
         dynamic += len(e) > 0

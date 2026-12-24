@@ -167,7 +167,7 @@ priv fn Net.hold_back(mut n: Net) fails { h3.Refused } {
     let total: u64 = 5000000
     let got: Vec<u64> = [0, 0]
     // Nobody asks the client for events once the requests are out.
-    for _ in 0..400u64 {
+    while n.now < 3_000_000_000 {
         if sent[1] is .None { while n.a.next_event(n.now) is .Some(_) { } }
         n.step()
         n.offer(mut sent, total)?
@@ -176,7 +176,7 @@ priv fn Net.hold_back(mut n: Net) fails { h3.Refused } {
     for x in sent { let y = x ?? 0; assert std.num.clamp(y, 400000, 1000000) == y }
     n.a.pause(0, true)
     let ends: u64 = 0
-    for _ in 0..3000u64 {
+    while n.now < 13_000_000_000 {
         while n.a.next_event(n.now) is .Some(e) {
             if e is .Data { stream, bytes } { got[stream / 4] += bytes.len() }
             if e is .End { .. } { ends += 1 }
@@ -187,7 +187,7 @@ priv fn Net.hold_back(mut n: Net) fails { h3.Refused } {
     assert got[1] == total && ends == 1
     assert got[0] < 1000000 && (sent[0] ?? 0) < 1300000
     n.a.pause(0, false)
-    for _ in 0..3000u64 {
+    while n.now < 23_000_000_000 {
         while n.a.next_event(n.now) is .Some(e) {
             if e is .Data { stream, bytes } { got[stream / 4] += bytes.len() }
             if e is .End { .. } { ends += 1 }
