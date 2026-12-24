@@ -116,7 +116,7 @@ Not tested: the kernel's WireGuard, IPv6 between the endpoints, a real network, 
 
 On an 8-core AMD EPYC virtual machine, one run, everything on that machine; expect other numbers elsewhere.
 
-- `wgdrive bench`, one core, no network: sealing and opening a 1420-byte packet takes 1.8 µs together, about 6.3 Gbit/s.
+- `wgdrive bench`, one core, no network: sealing and opening a 1420-byte packet takes 1.3 to 1.8 µs together, 6 to 8 Gbit/s.
 - One TCP connection of gVisor's stack through the test's relay, 64 MB, mean of 10: from Blood to wireguard-go 132 MB/s, from
   wireguard-go to Blood 104 MB/s, wireguard-go on both sides 105 MB/s. gVisor and the relay are in every number and may well be
   the limit, so this does not say which implementation is faster.

@@ -1,10 +1,10 @@
 #!/bin/sh
 # The full check: ./check.sh [size of the big file in MB]
-set -e
+set -eu
 cd "$(dirname "$0")"
 timeout 200 blood check
 timeout 100 blood lint src demo
 timeout 300 blood test src --release
 timeout 300 blood build sshdemo.main --release -o target/sshdemo
-(cd oracle && go vet . && go build -o ../target/oracle .)
+(cd oracle && go vet . && go build -buildvcs=false -o ../target/oracle .)
 timeout 900 ./interop.sh "${1:-100}"
