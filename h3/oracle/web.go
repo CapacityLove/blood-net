@@ -16,8 +16,8 @@ import (
 	"time"
 )
 
-// webServer starts our server program. The function stops it and gives its last lines.
-func webServer(args ...string) (int, func() string) {
+// webServer starts our server program. The function waits for its end, or kills it, and gives its last lines.
+func webServer(args ...string) (int, func(kill bool) string) {
 	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	check(err)
 	port := c.LocalAddr().(*net.UDPAddr).Port
@@ -31,7 +31,10 @@ func webServer(args ...string) (int, func() string) {
 	if line, err := r.ReadString('\n'); err != nil || line != "ready\n" {
 		panic("the server says " + line)
 	}
-	return port, func() string {
+	return port, func(kill bool) string {
+		if kill {
+			cmd.Process.Kill()
+		}
 		t := time.AfterFunc(40*time.Second, func() { cmd.Process.Kill() })
 		defer t.Stop()
 		b, _ := io.ReadAll(r)
@@ -100,7 +103,8 @@ func webTests(dir, peers string) []test {
 	add := func(name string, run func() error) { tests = append(tests, test{name, run}) }
 	server := func(f *faults, run func(addr string) error) func() error {
 		return func() error {
-			port, _ := webServer("seconds=90")
+			port, stop := webServer("seconds=90")
+			defer stop(true)
 			p, end := through(port, f)
 			defer end()
 			return run(fmt.Sprintf("localhost:%d", p))
@@ -193,7 +197,7 @@ func webTests(dir, peers string) []test {
 		port, last := webServer("guests=2", "seconds=60")
 		return wtSuite(fmt.Sprintf("localhost:%d", port), func() string {
 			// The program ends when the connections do.
-			s := last()
+			s := last(false)
 			_, s, _ = strings.Cut(s, "session ended ")
 			s, _, _ = strings.Cut(s, "\n")
 			return s

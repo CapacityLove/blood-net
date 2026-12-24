@@ -955,13 +955,28 @@ type test struct {
 }
 
 func main() {
+	switch os.Args[1] {
+	case "serve":
+		certFile, keyFile = os.Args[3], os.Args[4]
+		goServe(os.Args[2])
+	case "fetch":
+		rootFile = os.Args[5]
+		n, _ := strconv.Atoi(os.Args[3])
+		k, _ := strconv.Atoi(os.Args[4])
+		goFetch(os.Args[2], n, k)
+		return
+	}
 	driveBin, webBin = os.Args[1], os.Args[2]
 	dir, err := os.MkdirTemp("", "h3")
 	check(err)
 	defer os.RemoveAll(dir)
 	makeCerts(dir)
 	if len(os.Args) > 4 && os.Args[4] == "bench" {
-		bench()
+		ref := ""
+		if len(os.Args) > 5 {
+			ref = os.Args[5]
+		}
+		bench(ref)
 		return
 	}
 	tests := []test{
