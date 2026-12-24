@@ -110,6 +110,8 @@ priv fn conn_command(mut c: h3.Conn, w: Vec<str>, mut out: std.bytes.Bytes) fail
             "send" => c.send(number(w[1])?, unhex(w[3])?.view_of(), w[2] == "1")?
             "trailers" => c.trailers(number(w[1])?, fields_of(w[2])?)?
             "cancel" => c.cancel(number(w[1])?, number(w[2])?)
+            "transport_closed" => c.receive_close(number(w[1])?, "")
+            "room" => c.receive_room(number(w[1])?)
             "shutdown" => c.shutdown()
             "send_datagram" => c.send_datagram(number(w[1])?, unhex(w[2])?.view_of())?
             "connect_session" => out.push_str("= ${c.connect_session(w[1], w[2], [])?}\n")
@@ -147,6 +149,7 @@ priv fn report(mut c: h3.Conn, mut out: std.bytes.Bytes) {
             .Session { session } => "session ${session}"
             .SessionStream { session, stream, bidi } => "session_stream ${session} ${stream} ${bidi}"
             .SessionEnded { session, code, reason } => "session_ended ${session} ${code} ${hex(reason)}"
+            .Writable { stream } => "writable ${stream}"
             .Closed { code, reason } => "closed ${code} ${hex(reason)}"
         }
         out.push_str("< ${line}\n")

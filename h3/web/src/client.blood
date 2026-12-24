@@ -1,0 +1,225 @@
+namespace h3web
+
+/// A request under way, or a stream of a session. `sent` of `size` bytes of its body are written.
+struct Call { stream: u64, url: u64, size: u64, sent: u64, got: u64, status: str, trailer: str, over: bool, text: std.bytes.Bytes }
+
+struct Client {
+    link: h3link.Link
+    fd: std.os.Fd
+    poller: std.sys.Poller
+    urls: Vec<str>
+    calls: Vec<Call>
+    pattern: Pattern
+    started: u64
+    done: u64
+    bytes: u64
+    grams: u64
+    session: Option<u64>
+    /// The one-way stream the server opened in the session, and its text.
+    said: str
+    lines: str
+    wrong: str
+    closing: bool
+    /// Bytes to take a second, and when the next may be taken.
+    slow: u64
+    rest_until: u64
+}
+
+/// Splits `https://host[:port]/path`.
+fn split_url(url: str) -> Option<(str, str, str)> {
+    let rest = url.strip_prefix("https://") ?? return .None
+    let slash = for i in 0..rest.len() { if rest.byte(i) == '/' { break i } } else { rest.len() }
+    let authority = rest[0..slash].clone()
+    let path = if slash == rest.len() { "/" } else { rest[slash..rest.len()].clone() }
+    let host = for i in 0..authority.len() { if authority.byte(i) == ':' { break authority[0..i].clone() } } else { authority.clone() }
+    .Some((authority, host, path))
+}
+
+fn client(args: Vec<str>) -> str needs { std.sys.Host } {
+    let urls: Vec<str> = []
+    for a in args { if a.starts_with("https://") { urls.push(a.clone()) } }
+    if urls.is_empty() { return "no https:// address" }
+    let (authority, host, _) = split_url(urls[0]) ?? return "bad address"
+    let port = if authority.len() > host.len() { std.num.parse_u64(authority[host.len() + 1..authority.len()]) ?? 0 } else { 443u64 }
+    let roots = if option(args, "roots") is .Some(file) {
+        let pem = std.sys.Fs.read(file) ?? []
+        try { vtls.TrustStore.from_pem(pem.view_of())? } catch { e => return "roots: $e" }
+    } else { try { vtls.TrustStore.system()? } catch { e => return "system roots: $e" } }
+    let name = try { vtls.ServerName.parse(host)? } catch { vtls.BadServerName { .. } => return "bad host name" }
+    let to = if option(args, "to") is .Some(t) {
+        try { std.sys.SocketAddr.parse_bytes(t)? } catch { std.Malformed { .. } => return "bad to=" }
+    } else {
+        let found = std.sys.Dns.resolve(host) catch { e => return "cannot resolve: $e" }
+        // IPv4 only, to keep it short.
+        let v4 = for x in found { if !x.contains(":") { break x.clone() } } else { return "no IPv4 address" }
+        try { std.sys.SocketAddr.parse_bytes("$v4:$port")? } catch { std.Malformed { .. } => return "bad address" }
+    }
+    let tls = vtls.Client.from_config(vtls.ClientConfig { server_name: name, roots, alpn: ["h3"] })
+    let why = try { client_run(tls, to, urls, args)? } catch {
+        std.sys.IoError { .. } => "network error"
+        vtls.QuicTlsFailed { .. } => "TLS cannot start"
+    }
+    tls.close()
+    why
+}
+
+fn client_run(tls: vtls.Client, to: std.sys.SocketAddr, urls: Vec<str>, args: Vec<str>) -> str needs { std.sys.Host } fails { std.sys.IoError, vtls.QuicTlsFailed } {
+    let start = std.sys.Clock.now()
+    let any = std.sys.SocketAddr.parse_bytes("0.0.0.0:0") catch { std.Malformed { .. } => return "bug" }
+    let transport = quic.Conn.client(tls, quic.Config { idle_ms: 20000 }, random32(), 0, to, start, std.sys.Clock.wall())?
+    let c = Client {
+        link: h3link.Link.new(move transport, h3.Config { server: false, webtransport: args[0] == "wt" }), fd: open_socket(any)?, poller: std.sys.Poll.open()?,
+        urls: urls.clone(), calls: [], pattern: Pattern.new(), started: 0, done: 0, bytes: 0, grams: 0, session: .None, said: "", lines: "", wrong: "", closing: false,
+        slow: number(args, "slow", 0), rest_until: 0,
+    }
+    std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? ()
+    c.go(urls, args, start)
+    let took = (std.sys.Clock.now() - start) / 1000
+    let s = c.link.quic.stats()
+    let result = "requests ${c.done} bytes ${c.bytes} us $took lost ${s.lost} datagrams ${c.grams}"
+    let Client { link, fd, poller, wrong, lines, said, .. } = move c
+    link.free()
+    std.sys.Net.close_quiet(move fd)
+    std.sys.Poll.close(mut poller) ?? ()
+    let more = if said == "" { "" } else { " heard '$said'" }
+    if wrong == "" { "${lines}ok $result$more" } else { "${lines}failed: $wrong $result$more" }
+}
+
+fn Client.go(mut c: Client, urls: Vec<str>, args: Vec<str>, start: u64) needs { std.sys.Host } {
+    let limit = number(args, "seconds", 30) * 1_000_000_000
+    let b = std.bytes.Bytes.with_capacity(65536)
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let ready: Vec<std.sys.PollEvent> = []
+    let settled = false
+    while c.wrong == "" {
+        let now = std.sys.Clock.now()
+        if now - start > limit { c.wrong = "too slow"; break }
+        if now >= c.link.wake_at() { c.link.wake(now) }
+        while now >= c.rest_until {
+            let e = c.link.next_event(now) ?? break
+            if e is .Settings { .. } { settled = true }
+            c.handle(move e, args, now)
+        }
+        // Without waiting for the settings only a plain request can go.
+        if args[0] == "wt" { if settled && c.session_turn(urls, args) { break } } else if c.get_turn(urls, args, now) { break }
+        flush(mut c.link, c.fd, mut out)
+        let after = std.sys.Clock.now()
+        let at = std.num.min(c.link.wake_at(), if c.rest_until > after { c.rest_until } else { after + 100_000_000 })
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut c.poller, mut ready, .Some(at - std.num.min(at, after))) ?? 0
+        if ready.is_empty() { continue }
+        for _ in 0..64 {
+            b.clear()
+            let info = std.sys.Net.recv_from(c.fd, mut b, 65535) catch { std.sys.IoError { .. } => break }
+            c.link.datagram(0, info.addr, b.view_of(), std.sys.Clock.now())
+        }
+    }
+    c.link.close(std.sys.Clock.now())
+    flush(mut c.link, c.fd, mut out)
+}
+
+/// Starts requests and goes on with their bodies. True when all are answered.
+fn Client.get_turn(mut c: Client, urls: Vec<str>, args: Vec<str>, now: u64) -> bool {
+    let total = number(args, "n", urls.len())
+    let body = option(args, "body") is .Some(_)
+    let size = number(args, "body", 0)
+    while c.started < total && c.calls.len() < number(args, "parallel", 100) {
+        let url = c.started % urls.len()
+        let (authority, _, path) = split_url(urls[url]) ?? { c.wrong = "bad address"; return true }
+        let fields = [
+            h3.field(":method", if body { "POST" } else { "GET" }), h3.field(":scheme", "https"), h3.field(":authority", authority), h3.field(":path", path),
+            h3.field("user-agent", "h3web"), h3.field("accept", "*/*"),
+        ]
+        let id = c.link.http.request(std.slice.to_vec(fields), !body) catch { e => { c.wrong = "request refused: $e"; return true } }
+        c.started += 1
+        c.calls.push(Call { stream: id, url, size, sent: 0, got: 0, status: "", trailer: "", over: false, text: std.bytes.Bytes.new() })
+        if body { c.feed(c.calls.len() - 1, args, now) }
+    }
+    c.started == total && c.calls.is_empty()
+}
+
+fn Client.feed(mut c: Client, k: u64, args: Vec<str>, now: u64) {
+    let id = c.calls[k].stream
+    while !c.calls[k].over {
+        let at = c.calls[k].sent
+        let n = std.num.min(c.calls[k].size - at, PIECE)
+        let last = at + n == c.calls[k].size
+        let trailer = option(args, "trailer")
+        // The peer may have answered without wanting the rest.
+        c.link.http.send(id, c.pattern.at(at, n), last && trailer is .None) catch { h3.Refused.Malformed | h3.Refused.TooLarge | h3.Refused.Closing | h3.Refused.NotAllowed | h3.Refused.NoStream => { c.calls[k].over = true; return } }
+        c.calls[k].sent = at + n
+        if last {
+            c.calls[k].over = true
+            if trailer is .Some(t) { c.link.http.trailers(id, [h3.field("x-sum", t)]) ?? () }
+            return
+        }
+        if c.link.waiting(id, now) > 0 { return }
+    }
+}
+
+fn Client.call(c: Client, stream: u64) -> Option<u64> { c.calls.find_index({ x => x.stream == stream }) }
+
+fn Client.handle(mut c: Client, move e: h3.Event, args: Vec<str>, now: u64) {
+    match move e {
+        .Headers { stream, head, fields } => if c.call(stream) is .Some(k) {
+            if head is .Response { c.calls[k].status = h3.find_field(fields, ":status") ?? "" }
+            if head is .Trailers { c.calls[k].trailer = h3.find_field(fields, "x-echo") ?? "" }
+        } else if head is .Response && args[0] == "wt" { let s = h3.find_field(fields, ":status") ?? ""; if s != "200" { c.wrong = "session refused with $s" } }
+        .Data { stream, bytes } => {
+            c.bytes += bytes.len()
+            if c.slow > 0 { c.rest_until = now + bytes.len() * 1_000_000_000 / c.slow }
+            let .Some(k) = c.call(stream) else { c.said.push(std.text.from_utf8_lossy(bytes.view_of())); return }
+            if (option(args, "body") is .Some(_) || args[0] == "wt" || option(args, "check") is .Some(_)) && !c.pattern.is(c.calls[k].got, bytes.view_of()) { c.wrong = "stream $stream differs" }
+            c.calls[k].got += bytes.len()
+            if option(args, "out") is .Some(_) { c.calls[k].text.push_bytes(bytes.view_of()) }
+        }
+        .End { stream } => if c.call(stream) is .Some(k) { c.finish(k, args) }
+        .Writable { stream } => if c.call(stream) is .Some(k) { c.feed(k, args, now) }
+        .Reset { stream, code } => if c.call(stream) is .Some(_) { c.wrong = "stream $stream was reset with $code" }
+        .Datagram { bytes, .. } => c.grams += if c.pattern.is(0, bytes.view_of()) { 1 } else { 1000000 }
+        .Session { session } => c.session = .Some(session)
+        .SessionEnded { code, reason, .. } => c.wrong = "session ended with $code '$reason'"
+        .Closed { code, reason } => c.wrong = "closed with $code '$reason'"
+        _ => ()
+    }
+}
+
+fn Client.finish(mut c: Client, k: u64, args: Vec<str>) {
+    let x = c.calls.swap_remove(k) catch { std.NotFound { .. } => return }
+    if (option(args, "body") is .Some(_) || args[0] == "wt") && x.got != x.size { c.wrong = "stream ${x.stream} has ${x.got} bytes" }
+    if option(args, "trailer") is .Some(t) && x.trailer != t { c.wrong = "trailer '${x.trailer}'" }
+    if args[0] == "get" && option(args, "quiet") is .None { c.lines = "${c.lines}${x.status} ${x.got} ${c.urls[x.url]}\n" }
+    if x.text.len() > 0 { c.lines = "${c.lines}${std.text.from_utf8_lossy(x.text.view_of())}\n" }
+    c.done += 1
+}
+
+/// Runs the session: streams, a one-way message, datagrams, and the close with a code. True when it is over.
+fn Client.session_turn(mut c: Client, urls: Vec<str>, args: Vec<str>) -> bool needs { std.sys.Clock } {
+    if c.started == 0 {
+        c.started = 1
+        let (authority, _, path) = split_url(urls[0]) ?? { c.wrong = "bad address"; return true }
+        let _ = c.link.http.connect_session(authority, path, []) catch { e => { c.wrong = "session refused: $e"; return true } }
+    }
+    let session = c.session ?? return false
+    let now = std.sys.Clock.now()
+    let streams = number(args, "streams", 10)
+    if c.started == 1 {
+        c.started = 2
+        for _ in 0..streams {
+            let id = c.link.http.open_stream(session, true) catch { e => { c.wrong = "no stream: $e"; return true } }
+            c.calls.push(Call { stream: id, url: 0, size: number(args, "size", 1000), sent: 0, got: 0, status: "", trailer: "", over: false, text: std.bytes.Bytes.new() })
+            c.feed(c.calls.len() - 1, args, now)
+        }
+        let id = c.link.http.open_stream(session, false) catch { e => { c.wrong = "no stream: $e"; return true } }
+        c.link.http.send(id, "one way", true) ?? ()
+        for i in 0..number(args, "datagrams", 10) { c.link.http.send_datagram(session, c.pattern.at(0, 1 + i * 7 % 1000)) ?? () }
+    }
+    if c.done < streams || c.said == "" || c.grams * 100 < number(args, "datagrams", 10) * number(args, "least", 50) { return false }
+    if !c.closing {
+        c.closing = true
+        c.link.http.close_session(session, number(args, "code", 7).to_u32(), "done") ?? ()
+        c.rest_until = now + 300_000_000
+        return false
+    }
+    now >= c.rest_until
+}

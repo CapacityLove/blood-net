@@ -1,0 +1,70 @@
+/// h3web get URL... [key=value ...]     requests, and a line for each answer
+///     n=TOTAL parallel=N body=BYTES (POST; the answer must be the same) trailer=TEXT out=1 (print bodies) quiet=1
+/// h3web wt URL [streams=N size=BYTES datagrams=N code=N]     a WebTransport session with an echo
+///     for both: to=IP:PORT roots=FILE (otherwise the system's) seconds=N slow=BYTES_A_SECOND
+/// h3web server PORT CERT KEY [guests=N seconds=N bind=IP]     see `route` for what it answers
+namespace h3web
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 2 { std.sys.Stdio.eprintln("usage: see main.blood"); return 2 }
+    let why = match args[0] { "server" => server(args), "get" | "wt" => client(args), _ => "unknown command" }
+    std.sys.Stdio.write_out("$why\n") ?? ()
+    if why.starts_with("ok") || why.contains("\nok ") { 0 } else { 1 }
+}
+
+fn option(args: Vec<str>, key: str) -> Option<str> {
+    for a in args { if a.starts_with("$key=") { return .Some(a[key.len() + 1..a.len()].clone()) } }
+    .None
+}
+
+fn number(args: Vec<str>, key: str, usual: u64) -> u64 { if option(args, key) is .Some(v) { std.num.parse_u64(v) ?? usual } else { usual } }
+
+fn random32() -> [u8; 32] needs { std.sys.Random } {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, std.sys.Random.bytes(32) ?? [])
+    out
+}
+
+/// Test bodies: byte `i` is `i * i / 128`, which repeats every `PERIOD` bytes.
+struct Pattern { bytes: Vec<u8> }
+
+const PERIOD: u64 = 16384
+const PIECE: u64 = 65536
+
+fn Pattern.new() -> Pattern { Pattern { bytes: [((i * i / 128) & 255).to_u8() for i in 0u64..PERIOD + PIECE] } }
+
+fn Pattern.at(p: Pattern, offset: u64, n: u64) -> [u8] from { p } requires n <= 65536 {
+    let s = offset % PERIOD
+    p.bytes.view_range(s, s + n)
+}
+
+fn Pattern.is(p: Pattern, offset: u64, data: [u8]) -> bool {
+    let at: u64 = 0
+    while at < data.len {
+        let n = std.num.min(data.len - at, PIECE)
+        if !std.bytes.eq(p.at(offset + at, n), data[at..at + n]) { return false }
+        at += n
+    }
+    true
+}
+
+fn open_socket(at: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(at)?
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    fd
+}
+
+/// Sends what the link has. A full socket buffer counts as loss, which QUIC repairs.
+fn flush(mut l: h3link.Link, fd: std.os.Fd, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        out.clear()
+        let .Some(t) = l.transmit(std.sys.Clock.now(), mut out, 16) else { return }
+        let at: u64 = 0
+        while at < out.len() {
+            let end = std.num.min(out.len(), at + t.size)
+            let _ = std.sys.Net.send_to(fd, t.to, out.view_of()[at..end]) ?? 0
+            at = end
+        }
+    }
+}

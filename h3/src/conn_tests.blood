@@ -60,6 +60,7 @@ priv fn note(e: Event) -> str {
         .Session { session } => "session ${session}"
         .SessionStream { session, stream, bidi } => "stream ${session} ${stream} ${bidi}"
         .SessionEnded { session, code, reason } => "ended ${session} ${code} ${reason}"
+        .Writable { stream } => "writable ${stream}"
         .Closed { code, .. } => "closed ${code}"
     }
 }
@@ -289,6 +290,21 @@ test "a session's close message counts even when STOP_SENDING overtakes it" {
     p.a.close_session(s, 7, "bye")?
     p.run()
     assert story(mut p.seen_b) == "ended 0 7 bye, " && p.b.active() == 0
+}
+
+test "the end of the transport ends the session and the connection" {
+    let p = new_pair(true)
+    p.run()
+    let s = p.a.connect_session("a", "/wt", [])?
+    p.run()
+    p.b.accept_session(s, [])?
+    p.run()
+    let _ = story(mut p.seen_b)
+    p.b.receive_room(s)
+    p.b.receive_close(256, "")
+    p.b.receive_close(256, "")
+    p.run()
+    assert story(mut p.seen_b) == "writable 0, ended 0 0 the connection was closed, closed 256, " && p.b.is_over()
 }
 
 test "WebTransport codes map around the reserved ones" {

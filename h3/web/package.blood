@@ -1,0 +1,12 @@
+/// An HTTP/3 client and server over UDP: the example to start from, and what the comparisons run.
+Package {
+    name: "h3web"
+    src: "src"
+    entry: "h3web.main"
+    deps: [
+        Dep { name: "h3" }
+        Dep { name: "h3link", caps: [.Fs] }
+        Dep { name: "quic", caps: [.Fs] }
+        Dep { name: "vtls", source: .Git { url: "https://github.com/CapacityLove/blood-rtc", tag: "v0.2.0", path: "vtls" }, caps: [.Fs] }
+    ]
+}

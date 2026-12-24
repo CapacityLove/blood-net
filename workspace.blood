@@ -1,2 +1,2 @@
 /// Network protocols for Blood. Each member is its own package; `drive` programs are for tests.
-Workspace { members: ["quic", "quic/drive", "h3", "h3/drive"] }
+Workspace { members: ["quic", "quic/drive", "h3", "h3/drive", "h3/link", "h3/web"] }

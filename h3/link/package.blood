@@ -1,0 +1,7 @@
+/// HTTP/3 over QUIC, still without I/O: joins an `h3.Conn` to a `quic.Conn`.
+Package {
+    name: "h3link"
+    src: "src"
+    deps: [Dep { name: "h3" }, Dep { name: "quic", caps: [.Fs] }]
+    test_deps: [Dep { name: "vtls", source: .Git { url: "https://github.com/CapacityLove/blood-rtc", tag: "v0.2.0", path: "vtls" }, caps: [.Fs] }]
+}

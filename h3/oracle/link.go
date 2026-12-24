@@ -197,7 +197,11 @@ func newLink(conn *quic.Conn, server, wt bool, on func(l *link, ev []string)) (*
 			if err != nil {
 				return
 			}
-			l.post(func() { l.outs[uint64(s.StreamID())] = l.pump(s); l.ins[uint64(s.StreamID())] = s; go l.read(uint64(s.StreamID()), s) })
+			l.post(func() {
+				l.outs[uint64(s.StreamID())] = l.pump(s)
+				l.ins[uint64(s.StreamID())] = s
+				go l.read(uint64(s.StreamID()), s)
+			})
 		}
 	}()
 	go func() {

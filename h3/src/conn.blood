@@ -68,7 +68,9 @@ pub enum Event {
     /// The peer opened a stream in the session.
     SessionStream { session: u64, stream: u64, bidi: bool }
     SessionEnded { session: u64, code: u64, reason: str }
-    /// The peer broke the protocol and the connection is over.
+    /// The transport has sent what was waiting on this stream; see [[Conn.receive_room]].
+    Writable { stream: u64 }
+    /// The connection is over: the peer broke the protocol, or the transport said so. 256 is a normal end.
     Closed { code: u64, reason: str }
 }
 
@@ -245,6 +247,19 @@ priv fn Conn.flush_qpack(mut c: Conn) {
     if enc.len() > 0 { c.act(.Write { stream: c.control + 4, bytes: enc, fin: false }) }
     let dec = c.dec.take()
     if dec.len() > 0 { c.act(.Write { stream: c.control + 8, bytes: dec, fin: false }) }
+}
+
+/// The transport's connection is over, by the peer's `code` or a timeout.
+pub fn Conn.receive_close(mut c: Conn, code: u64, reason: str) {
+    if c.over { return }
+    c.over = true
+    if c.session is .Some(session) && c.find(session) is .Some(i) && c.streams[i].session { c.tell(.SessionEnded { session, code: 0, reason: "the connection was closed" }) }
+    c.tell(.Closed { code, reason: reason.clone() })
+}
+
+/// The transport can take more on this stream after it was full. The application sees `Writable`.
+pub fn Conn.receive_room(mut c: Conn, stream: u64) {
+    if c.find(stream) is .Some(i) && !c.over && !c.streams[i].said { c.tell(.Writable { stream }) }
 }
 
 /// Ends the connection with an error of our own or the peer's making.

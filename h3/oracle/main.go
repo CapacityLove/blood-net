@@ -10,6 +10,8 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +22,8 @@ import (
 	"net/textproto"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,22 +33,47 @@ import (
 	"github.com/quic-go/webtransport-go"
 )
 
-var driveBin string
+var driveBin, webBin string
 
 func quicConf() *quic.Config {
 	return &quic.Config{EnableDatagrams: true, EnableStreamResetPartialDelivery: true, MaxIncomingStreams: 1000, MaxIncomingUniStreams: 1000, MaxIdleTimeout: 20 * time.Second}
 }
 
-func serverTLS() *tls.Config {
+// Files with a root certificate, and a certificate and key for localhost.
+var rootFile, certFile, keyFile string
+
+func makeCerts(dir string) {
+	write := func(name, kind string, der []byte) string {
+		p := filepath.Join(dir, name)
+		check(os.WriteFile(p, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}), 0o600))
+		return p
+	}
+	ca, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	check(err)
+	root := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test root"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, root, root, &ca.PublicKey, ca)
+	check(err)
+	rootFile = write("root.pem", "CERTIFICATE", der)
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	check(err)
-	t := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"localhost"}, NotAfter: time.Now().Add(time.Hour)}
-	der, err := x509.CreateCertificate(rand.Reader, t, t, &key.PublicKey, key)
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "localhost"}, DNSNames: []string{"localhost"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, err = x509.CreateCertificate(rand.Reader, leaf, root, &key.PublicKey, ca)
 	check(err)
-	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}, NextProtos: []string{"h3"}}
+	certFile = write("cert.pem", "CERTIFICATE", der)
+	der, err = x509.MarshalPKCS8PrivateKey(key)
+	check(err)
+	keyFile = write("key.pem", "PRIVATE KEY", der)
 }
 
-func clientTLS() *tls.Config { return &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}} }
+func serverTLS() *tls.Config {
+	c, err := tls.LoadX509KeyPair(certFile, keyFile)
+	check(err)
+	return &tls.Config{Certificates: []tls.Certificate{c}, NextProtos: []string{"h3"}}
+}
+
+func clientTLS() *tls.Config {
+	return &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h3"}}
+}
 
 func check(err error) {
 	if err != nil {
@@ -161,6 +190,11 @@ func fetch(rt http.RoundTripper, method, url string, body io.Reader, more ...str
 
 func goClient() error {
 	addr, links := serve(false, site())
+	return goSuite(addr, links)
+}
+
+// goSuite uses a server with everything there is. links is nil when the server is a program of its own.
+func goSuite(addr string, links chan *link) error {
 	tr := &http3.Transport{TLSClientConfig: clientTLS(), QUICConfig: quicConf(), EnableDatagrams: true, DisableCompression: true}
 	defer tr.Close()
 	base := "https://" + addr
@@ -174,7 +208,10 @@ func goClient() error {
 			return fmt.Errorf("the server did not see %.60q in %.400q", s, b)
 		}
 	}
-	l := <-links
+	var l *link
+	if links != nil {
+		l = <-links
+	}
 	res, b, err := fetch(tr, "GET", base+"/big", nil)
 	if err = errors.Join(err, want("big body", bytes.Equal(b, pattern(big1)), true)); err != nil {
 		return err
@@ -250,6 +287,15 @@ func goClient() error {
 	if err = datagrams(addr, links); err != nil {
 		return err
 	}
+	if links == nil {
+		// After this the server takes no more on the connection, and quic-go has to open another.
+		for _, path := range []string{"/goaway", "/hints", "/hints"} {
+			if _, _, err = fetch(tr, "GET", base+path, nil); err != nil {
+				return fmt.Errorf("around GOAWAY: %w", err)
+			}
+		}
+		return nil
+	}
 	// Nothing is left behind, and a closing server takes no more requests.
 	for range 50 {
 		s, err := l.call("active")
@@ -284,7 +330,9 @@ func datagrams(addr string, links chan *link) error {
 		return err
 	}
 	defer qc.CloseWithError(0x100, "")
-	<-links
+	if links != nil {
+		<-links
+	}
 	cc := (&http3.Transport{EnableDatagrams: true}).NewClientConn(qc)
 	select {
 	case <-cc.ReceivedSettings():
@@ -310,10 +358,19 @@ func datagrams(addr string, links chan *link) error {
 	if err = want("extended CONNECT", res.StatusCode, 200); err != nil {
 		return err
 	}
-	if err = s.SendDatagram([]byte("ping")); err != nil {
-		return err
+	// Datagrams may be lost.
+	var b []byte
+	for range 20 {
+		if err = s.SendDatagram([]byte("ping")); err != nil {
+			return err
+		}
+		short, stop := context.WithTimeout(ctx, 300*time.Millisecond)
+		b, err = s.ReceiveDatagram(short)
+		stop()
+		if err == nil {
+			break
+		}
 	}
-	b, err := s.ReceiveDatagram(ctx)
 	if err = errors.Join(err, want("datagram", string(b), "ping")); err != nil {
 		return err
 	}
@@ -327,6 +384,10 @@ func datagrams(addr string, links chan *link) error {
 
 func curl() error {
 	addr, _ := serve(false, site())
+	return curlSuite(addr, "h3drive")
+}
+
+func curlSuite(addr, name string) error {
 	f, err := os.CreateTemp("", "h3")
 	check(err)
 	defer os.Remove(f.Name())
@@ -346,7 +407,7 @@ func curl() error {
 		return err
 	}
 	b, err = run("-o", "/dev/null", "-w", "%{http_version} %{http_code} %header{server}", "-I", "https://"+addr+"/head")
-	return errors.Join(err, want("curl HEAD", string(b), "3 200 h3drive"))
+	return errors.Join(err, want("curl HEAD", string(b), "3 200 "+name))
 }
 
 // ---- our client ----
@@ -460,7 +521,15 @@ func request(method, addr, path string, more ...string) string {
 	return pack(append([]string{":method", method, ":scheme", "https", ":authority", addr, ":path", path}, more...)...)
 }
 
-func goServer() error {
+func startServer(h http.Handler) (*http3.Server, int) {
+	srv := &http3.Server{Handler: h, EnableDatagrams: true, QUICConfig: quicConf(), TLSConfig: serverTLS()}
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	check(err)
+	go srv.Serve(pc)
+	return srv, pc.LocalAddr().(*net.UDPAddr).Port
+}
+
+func goMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/dump", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("x-long", r.Header.Get("x-long"))
@@ -495,12 +564,22 @@ func goServer() error {
 			s.SendDatagram(append(b, []byte(r.Proto)...))
 		}
 	})
-	srv := &http3.Server{Handler: mux, EnableDatagrams: true, QUICConfig: quicConf(), TLSConfig: serverTLS()}
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	check(err)
-	go srv.Serve(pc)
+	mux.HandleFunc("/{size}", func(w http.ResponseWriter, r *http.Request) {
+		n, err := strconv.Atoi(r.PathValue("size"))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("content-length", strconv.Itoa(n))
+		w.Write(pattern(n))
+	})
+	return mux
+}
+
+func goServer() error {
+	srv, port := startServer(goMux())
 	defer srv.Close()
-	addr := fmt.Sprintf("localhost:%d", pc.LocalAddr().(*net.UDPAddr).Port)
+	addr := fmt.Sprintf("localhost:%d", port)
 	c, err := dialClient(addr, false)
 	if err != nil {
 		return err
@@ -602,7 +681,9 @@ func goServer() error {
 		return err
 	}
 	go srv.Shutdown(context.Background())
-	if err = c.wait("GOAWAY", func() bool { return strings.HasPrefix(strings.Join(c.log, "\n"), "got") && strings.Contains(strings.Join(c.log, "\n"), "goaway") }); err != nil {
+	if err = c.wait("GOAWAY", func() bool {
+		return strings.HasPrefix(strings.Join(c.log, "\n"), "got") && strings.Contains(strings.Join(c.log, "\n"), "goaway")
+	}); err != nil {
 		return err
 	}
 	if _, err = c.call("request 1 " + request("GET", addr, "/dump")); err == nil {
@@ -615,7 +696,7 @@ func goServer() error {
 
 func wtClient() error {
 	ended := make(chan string, 1)
-	addr, links := serve(true, func(l *link, ev []string) {
+	addr, _ := serve(true, func(l *link, ev []string) {
 		switch ev[0] {
 		case "headers":
 			if get(unpack(ev[3]), ":path") != "/wt" {
@@ -645,6 +726,18 @@ func wtClient() error {
 			ended <- ev[2] + " " + string(unhx(ev[3]))
 		}
 	})
+	return wtSuite(addr, func() string {
+		select {
+		case e := <-ended:
+			return e
+		case <-time.After(10 * time.Second):
+			return "nothing"
+		}
+	})
+}
+
+// wtSuite uses a WebTransport echo; ended tells how the server saw the session end.
+func wtSuite(addr string, ended func() string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	t := &webtransport.Transport{TLSClientConfig: clientTLS()}
@@ -652,7 +745,6 @@ func wtClient() error {
 	if res, _, err := t.Dial(ctx, "https://"+addr+"/no", nil); err == nil || res == nil || res.StatusCode != 403 {
 		return fmt.Errorf("a refused session: %v %v", res, err)
 	}
-	<-links
 	// Dial closes the connection right after the session, and the close message may be lost with it. So here the
 	// connection is ours.
 	conf := quicConf()
@@ -721,15 +813,14 @@ func wtClient() error {
 	if err = s.CloseWithError(1234, "bye"); err != nil {
 		return err
 	}
-	select {
-	case e := <-ended:
-		return want("session close", e, "1234 bye")
-	case <-ctx.Done():
-		return errors.New("the server did not see the session end")
-	}
+	// The close message needs a moment before the connection may go.
+	time.Sleep(200 * time.Millisecond)
+	qc.CloseWithError(0x100, "")
+	return want("session close", ended(), "1234 bye")
 }
 
-func wtServer() error {
+// startSessions is an echo with webtransport-go; the channel tells how a session ended.
+func startSessions() (int, func(), chan error) {
 	mux := http.NewServeMux()
 	h3s := &http3.Server{Handler: mux, TLSConfig: serverTLS(), EnableDatagrams: true}
 	webtransport.ConfigureHTTP3Server(h3s)
@@ -777,8 +868,26 @@ func wtServer() error {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	check(err)
 	go srv.Serve(pc)
-	defer srv.Close()
-	addr := fmt.Sprintf("localhost:%d", pc.LocalAddr().(*net.UDPAddr).Port)
+	return pc.LocalAddr().(*net.UDPAddr).Port, func() { srv.Close() }, ended
+}
+
+func wtEnd(ended chan error, code webtransport.SessionErrorCode, text string) error {
+	select {
+	case err := <-ended:
+		var se *webtransport.SessionError
+		if !errors.As(err, &se) || !se.Remote || se.ErrorCode != code || se.Message != text {
+			return fmt.Errorf("the session ended with %v", err)
+		}
+		return nil
+	case <-time.After(10 * time.Second):
+		return errors.New("the server did not see the session end")
+	}
+}
+
+func wtServer() error {
+	port, stop, ended := startSessions()
+	defer stop()
+	addr := fmt.Sprintf("localhost:%d", port)
 	c, err := dialClient(addr, true)
 	if err != nil {
 		return err
@@ -837,37 +946,40 @@ func wtServer() error {
 	if _, err = c.call("close_session " + ses + " 4321 done"); err != nil {
 		return err
 	}
-	select {
-	case err = <-ended:
-		var se *webtransport.SessionError
-		if !errors.As(err, &se) || !se.Remote || se.ErrorCode != 4321 || se.Message != "done" {
-			return fmt.Errorf("the session ended with %v", err)
-		}
-		return nil
-	case <-time.After(10 * time.Second):
-		return errors.New("the server did not see the session end")
-	}
+	return wtEnd(ended, 4321, "done")
+}
+
+type test struct {
+	name string
+	run  func() error
 }
 
 func main() {
-	driveBin = os.Args[1]
+	driveBin, webBin = os.Args[1], os.Args[2]
+	dir, err := os.MkdirTemp("", "h3")
+	check(err)
+	defer os.RemoveAll(dir)
+	makeCerts(dir)
+	if len(os.Args) > 4 && os.Args[4] == "bench" {
+		bench()
+		return
+	}
+	tests := []test{
+		{"over quic-go: quic-go client, our server", goClient},
+		{"over quic-go: curl, our server", curl},
+		{"over quic-go: our client, quic-go server", goServer},
+		{"over quic-go: webtransport-go client, our server", wtClient},
+		{"over quic-go: our client, webtransport-go server", wtServer},
+	}
 	failed := false
-	for _, t := range []struct {
-		name string
-		run  func() error
-	}{
-		{"quic-go client, our server", goClient},
-		{"curl, our server", curl},
-		{"our client, quic-go server", goServer},
-		{"webtransport-go client, our server", wtClient},
-		{"our client, webtransport-go server", wtServer},
-	} {
+	for _, t := range append(tests, webTests(dir, os.Args[3])...) {
 		done := make(chan error, 1)
+		start := time.Now()
 		go func() { done <- t.run() }()
 		var err error
 		select {
 		case err = <-done:
-		case <-time.After(60 * time.Second):
+		case <-time.After(100 * time.Second):
 			err = errors.New("timed out")
 		}
 		if err != nil {
@@ -875,9 +987,10 @@ func main() {
 			fmt.Printf("FAIL %s: %v\n", t.name, err)
 			continue
 		}
-		fmt.Printf("ok   %s\n", t.name)
+		fmt.Printf("ok   %s, %.1f s\n", t.name, time.Since(start).Seconds())
 	}
 	if failed {
+		os.RemoveAll(dir)
 		os.Exit(1)
 	}
 }
