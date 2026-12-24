@@ -289,8 +289,14 @@ func goSuite(addr string, links chan *link) error {
 	}
 	if links == nil {
 		// After this the server takes no more on the connection, and quic-go has to open another.
-		for _, path := range []string{"/goaway", "/hints", "/hints"} {
-			if _, _, err = fetch(tr, "GET", base+path, nil); err != nil {
+		for i, path := range []string{"/goaway", "/hints", "/hints"} {
+			_, _, err = fetch(tr, "GET", base+path, nil)
+			if err != nil && i == 1 && (strings.Contains(err.Error(), "H3_NO_ERROR (local)") || strings.Contains(err.Error(), "H3_REQUEST_REJECTED (remote)")) {
+				// GOAWAY came late, after this request went out: quic-go gives it up, or the server refuses it. The next
+				// one has to work.
+				continue
+			}
+			if err != nil {
 				return fmt.Errorf("around GOAWAY: %w", err)
 			}
 		}
