@@ -148,4 +148,4 @@ Not checked: browsers, WebTransport with anything but webtransport-go, loss with
 
 ## Origin
 
-The Huffman code and static table are taken from `pkg/http/h3` of Blood 0.0.22 (MIT); the rest is written for this package.
+The Huffman code and static table are taken from `pkg/http/h3` of Blood 0.0.22 (MIT, Copyright (c) 2026 Anomaly, [LICENSE-BLOOD](LICENSE-BLOOD)); the rest is written for this package.
