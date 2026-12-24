@@ -210,7 +210,8 @@ pub fn Conn.read(mut c: Conn, id: u64, max: u64, mut out: std.bytes.Bytes) -> bo
             c.spaces[2].todo.push(.MaxStreamData { id })
         }
     }
-    if c.streams[s].inp.done() {
+    // A reset that waits for these bytes is not the end of a whole stream: `try_cut` tells it.
+    if c.streams[s].inp.done() && c.streams[s].cut is .None {
         c.streams[s].in_over = true
         c.maybe_forget(s)
         return true
