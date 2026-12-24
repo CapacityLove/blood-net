@@ -1,0 +1,154 @@
+/// What makes a list of fields an HTTP message (RFC 9114, 4.2 and 4.3; RFC 9220).
+namespace h3
+
+/// What the connection has to know about a message.
+@derive(Copy)
+priv struct Shape {
+    /// A CONNECT request, so the stream is a tunnel.
+    priv tunnel: bool = false
+    priv webtransport: bool = false
+    priv head: bool = false
+    priv status: u64 = 0
+    priv length: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct Malformed {}
+
+/// The pseudo-header fields of a request; for a response only `:status`.
+priv struct Pseudo { priv method: Option<str> = .None, priv scheme: Option<str> = .None, priv authority: Option<str> = .None, priv path: Option<str> = .None, priv protocol: Option<str> = .None, priv status: Option<str> = .None }
+
+priv fn once(mut slot: Option<str>, value: str) fails { Malformed } {
+    if slot is .Some(_) { fail Malformed {} }
+    slot = .Some(value.clone())
+}
+
+/// Splits off the pseudo-header fields and checks every other one.
+priv fn read_fields(fields: Vec<Field>, mut p: Pseudo, mut shape: Shape) -> Option<str> fails { Malformed } {
+    let regular = false
+    let host: Option<str> = .None
+    for f in fields {
+        if !value_ok(f.value) { fail Malformed {} }
+        if f.name.starts_with(":") {
+            if regular { fail Malformed {} }
+            match f.name {
+                ":method" => once(mut p.method, f.value)?
+                ":scheme" => once(mut p.scheme, f.value)?
+                ":authority" => once(mut p.authority, f.value)?
+                ":path" => once(mut p.path, f.value)?
+                ":protocol" => once(mut p.protocol, f.value)?
+                ":status" => once(mut p.status, f.value)?
+                _ => fail Malformed {}
+            }
+            continue
+        }
+        regular = true
+        if !name_ok(f.name) { fail Malformed {} }
+        match f.name {
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => fail Malformed {}
+            "te" => if f.value != "trailers" { fail Malformed {} }
+            "host" => once(mut host, f.value)?
+            "content-length" => {
+                let n = digits(f.value) ?? fail Malformed {}
+                if shape.length is .Some(m) && m != n { fail Malformed {} }
+                shape.length = .Some(n)
+            }
+            _ => ()
+        }
+    }
+    host
+}
+
+priv fn digits(s: str) -> Option<u64> {
+    if s.len == 0 || s.len > 18 { return .None }
+    let v: u64 = 0
+    let raw: [u8] = s
+    for b in raw {
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    .Some(v)
+}
+
+/// A lowercase token.
+priv fn name_ok(s: str) -> bool {
+    if s.len == 0 { return false }
+    let raw: [u8] = s
+    for b in raw {
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || match b {
+            '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true
+            _ => false
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// No control characters that could end a line further on, and no spaces around.
+priv fn value_ok(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0 { return true }
+    for x in b { if x == 0 || x == 10 || x == 13 { return false } }
+    b[0] != 32 && b[0] != 9 && b[b.len - 1] != 32 && b[b.len - 1] != 9
+}
+
+priv fn check_request(fields: Vec<Field>) -> Shape fails { Malformed } {
+    let p = Pseudo {}
+    let shape = Shape {}
+    let host = read_fields(fields, mut p, mut shape)?
+    if p.status is .Some(_) { fail Malformed {} }
+    let method = p.method.clone() ?? fail Malformed {}
+    if !token_ok(method) { fail Malformed {} }
+    shape.head = method == "HEAD"
+    shape.tunnel = method == "CONNECT"
+    if p.protocol is .Some(protocol) {
+        if !shape.tunnel { fail Malformed {} }
+        shape.webtransport = protocol == "webtransport" || protocol == "webtransport-h3"
+    } else if shape.tunnel {
+        if p.scheme is .Some(_) || p.path is .Some(_) { fail Malformed {} }
+        let to = p.authority.clone() ?? fail Malformed {}
+        if to.len == 0 { fail Malformed {} }
+        return shape
+    }
+    let scheme = p.scheme.clone() ?? fail Malformed {}
+    let path = p.path.clone() ?? fail Malformed {}
+    if scheme == "http" || scheme == "https" {
+        if !path.starts_with("/") && !(path == "*" && method == "OPTIONS") { fail Malformed {} }
+        let to = p.authority.clone() ?? host.clone() ?? fail Malformed {}
+        if to.len == 0 { fail Malformed {} }
+        if host is .Some(h) && h != to { fail Malformed {} }
+    }
+    shape
+}
+
+/// Methods keep their case, unlike field names.
+priv fn token_ok(s: str) -> bool { name_ok(std.text.ascii_lower_str(s)) }
+
+priv fn check_response(fields: Vec<Field>) -> Shape fails { Malformed } {
+    let p = Pseudo {}
+    let shape = Shape {}
+    let _ = read_fields(fields, mut p, mut shape)?
+    if p.method is .Some(_) || p.scheme is .Some(_) || p.authority is .Some(_) || p.path is .Some(_) || p.protocol is .Some(_) { fail Malformed {} }
+    let status = p.status.clone() ?? fail Malformed {}
+    let code = digits(status) ?? fail Malformed {}
+    if status.len != 3 || code < 100 || code == 101 { fail Malformed {} }
+    shape.status = code
+    shape
+}
+
+priv fn check_trailers(fields: Vec<Field>) fails { Malformed } {
+    for f in fields {
+        if f.name.starts_with(":") || !name_ok(f.name) || !value_ok(f.value) { fail Malformed {} }
+        match f.name {
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" | "content-length" | "te" => fail Malformed {}
+            _ => ()
+        }
+    }
+}
+
+/// The size by which `SETTINGS_MAX_FIELD_SECTION_SIZE` counts.
+pub fn fields_size(fields: Vec<Field>) -> u64 {
+    let n: u64 = 0
+    for f in fields { n += entry_size(f.name, f.value) }
+    n
+}

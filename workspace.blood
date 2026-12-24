@@ -1,2 +1,2 @@
-/// Network protocols for Blood. Each member is its own package.
-Workspace { members: [] }
+/// Network protocols for Blood. Each member is its own package; `drive` programs are for tests.
+Workspace { members: ["h3", "h3/drive"] }

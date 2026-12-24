@@ -1,0 +1,1075 @@
+/// An HTTP/3 connection as a state machine over any QUIC: it is told what arrived and says what to send.
+///
+/// Give it stream bytes with [[Conn.receive]], then take [[Conn.next_event]] until there are none, and carry out
+/// [[Conn.next_action]] until there are none. It opens every stream of its side itself and numbers them the way QUIC
+/// does, so nothing else may open streams on the connection. A transport out of stream credit has to hold the writes
+/// for new streams until the peer allows more.
+namespace h3
+
+@derive(Copy)
+pub struct Config {
+    pub server: bool
+    /// The largest field section to accept, counted as in [[fields_size]]. The transport's window for one stream must
+    /// be larger, because a section is used only when all of it is here.
+    pub max_fields: u64 = 65536
+    /// The compression table that the peer may use, and how many streams may wait for it.
+    pub table: u64 = 4096
+    pub blocked: u64 = 16
+    /// The largest compression table to use for sending; 0 keeps to the static one.
+    pub own_table: u64 = 4096
+    /// HTTP Datagrams. The transport must have offered QUIC datagrams.
+    pub datagrams: bool = true
+    /// A server that takes Extended CONNECT.
+    pub connect: bool = true
+    /// Offer or accept WebTransport. Needs `datagrams`, and `connect` on a server.
+    pub webtransport: bool = false
+}
+
+pub enum Action {
+    /// Open the next stream of this kind; it gets the number `stream`.
+    Open { stream: u64, bidi: bool }
+    Write { stream: u64, bytes: Vec<u8>, fin: bool }
+    /// Stop sending. The first `keep` bytes should still arrive (RESET_STREAM_AT) if the transport can do that.
+    Reset { stream: u64, code: u64, keep: u64 }
+    /// Ask the peer to stop sending, and drop what still comes: this stream must not be reported any more.
+    Stop { stream: u64, code: u64 }
+    Datagram { bytes: Vec<u8> }
+    /// This many received bytes have been used: widen the connection's window, and the stream's if it is not over.
+    Credit { stream: u64, bytes: u64 }
+    /// Close the connection with an application error.
+    Close { code: u64, reason: str }
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Head { Request, Response, Interim, Trailers }
+
+/// What the peer's settings allow.
+@derive(Copy)
+pub struct Peer { pub max_fields: u64 = 18446744073709551615, pub datagrams: bool = false, pub connect: bool = false, pub webtransport: bool = false, priv draft15: bool = false }
+
+pub enum Event {
+    Settings { peer: Peer }
+    /// `head` says which part of the message it is. A final response or a request comes once, interim ones before it.
+    Headers { stream: u64, head: Head, fields: Vec<Field> }
+    Data { stream: u64, bytes: Vec<u8> }
+    /// The peer's message, or its half of a tunnel or WebTransport stream, is complete.
+    End { stream: u64 }
+    /// The peer's half will not be complete: the peer reset it, or it broke the rules and we did.
+    /// A server may see it for a request that was never reported. On WebTransport streams the code is the application's.
+    Reset { stream: u64, code: u64 }
+    /// The peer does not want the rest of our half.
+    Stopped { stream: u64, code: u64 }
+    /// A datagram of a request, a tunnel or a WebTransport session.
+    Datagram { stream: u64, bytes: Vec<u8> }
+    /// The peer is closing: requests with this number and later were not processed.
+    GoAway { id: u64 }
+    /// The session of this CONNECT stream is open. A server gets it after [[Conn.accept_session]].
+    Session { session: u64 }
+    /// The peer opened a stream in the session.
+    SessionStream { session: u64, stream: u64, bidi: bool }
+    SessionEnded { session: u64, code: u64, reason: str }
+    /// The peer broke the protocol and the connection is over.
+    Closed { code: u64, reason: str }
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum Refused {
+    /// The fields are not a valid message, or it is not the time for them.
+    Malformed
+    /// Larger than the peer accepts.
+    TooLarge
+    /// The connection is closing or closed.
+    Closing
+    /// The peer's settings have not come, or do not allow this.
+    NotAllowed
+    /// No such stream, or our half of it is over.
+    NoStream
+}
+
+@derive(Copy)
+priv enum Kind {
+    /// The type is still to be read.
+    Fresh
+    Control
+    Encoder
+    Decoder
+    /// Everything that comes is thrown away.
+    Skip
+    Message
+    /// A WebTransport stream whose session is not open yet.
+    Waiting { session: u64 }
+    Wt { session: u64 }
+}
+
+@derive(Copy, Eq)
+priv enum Stage { Head, Body, Over }
+
+priv struct Stream {
+    priv id: u64
+    priv kind: Kind
+    /// Received and not yet used.
+    priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv fin: bool = false
+    /// The peer's half and our half are over.
+    priv heard: bool = false
+    priv said: bool = false
+    /// What is left of the current DATA frame, or of one to skip.
+    priv left: u64 = 0
+    priv data: bool = false
+    priv stage: Stage = .Head
+    priv out: Stage = .Head
+    /// The insertions that the field section at the front waits for.
+    priv need: u64 = 0
+    priv shape: Shape = Shape {}
+    priv got: u64 = 0
+    /// Our request, for how to read the response.
+    priv asked: Shape = Shape {}
+    /// Bytes at the start of our half that must arrive even if we reset it.
+    priv keep: u64 = 0
+    /// An open WebTransport session, and what has come of the current capsule.
+    priv session: bool = false
+    priv capsule: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv capsule_skip: u64 = 0
+}
+
+pub struct Conn {
+    priv cfg: Config
+    priv streams: Vec<Stream> = []
+    priv index: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    priv enc: QpackEncoder
+    priv dec: QpackDecoder
+    priv actions: std.VecDeque<Action> = std.VecDeque.new<Action>()
+    priv events: std.VecDeque<Event> = std.VecDeque.new<Event>()
+    priv over: bool = false
+    priv peer: Peer = Peer {}
+    priv settled: bool = false
+    priv next_bidi: u64
+    priv next_uni: u64
+    /// Our control and QPACK streams.
+    priv control: u64
+    /// Which critical streams the peer has opened: control, encoder, decoder.
+    priv opened: [bool; 3] = [false; 3]
+    /// One past the highest request number seen by a server.
+    priv top: u64 = 0
+    /// The limit we announced, and the one the peer did.
+    priv leaving: Option<u64> = .None
+    priv peer_leaving: Option<u64> = .None
+    priv max_push: Option<u64> = .None
+    /// The WebTransport session that is open or being opened.
+    priv session: Option<u64> = .None
+    /// Streams that may be over by now.
+    priv done: Vec<u64> = []
+}
+
+/// Streams that may wait for their WebTransport session to open.
+priv const WAITING_MAX: u64 = 16
+priv const CAPSULE_MAX: u64 = 65536
+priv const CAPSULE_DATAGRAM: u64 = 0x0
+priv const CAPSULE_CLOSE: u64 = 0x2843
+/// WebTransport application codes are mapped into a range of HTTP/3 codes, around the reserved ones.
+priv const WT_FIRST: u64 = 0x52e4a40fa8db
+priv const WT_LAST: u64 = 0x52e5ac983162
+
+/// Starts the connection: the actions open the control streams and send our settings.
+pub fn Conn.new(cfg: Config) -> Conn requires !cfg.webtransport || (cfg.datagrams && (cfg.connect || !cfg.server)) {
+    let first: u64 = if cfg.server { 3 } else { 2 }
+    let c = Conn { cfg, enc: QpackEncoder.new(), dec: QpackDecoder.new(cfg.table), next_bidi: if first == 3 { 1 } else { 0 }, next_uni: first + 12, control: first }
+    let b = std.bytes.Bytes.new()
+    push_varint(mut b, UNI_CONTROL)
+    push_frame(mut b, FRAME_SETTINGS, c.settings().view_of())
+    c.act(.Open { stream: first, bidi: false })
+    c.act(.Write { stream: first, bytes: b.into_vec(), fin: false })
+    for (id, ty) in [(first + 4, UNI_ENCODER), (first + 8, UNI_DECODER)] {
+        c.act(.Open { stream: id, bidi: false })
+        c.act(.Write { stream: id, bytes: [ty.to_u8()], fin: false })
+    }
+    c
+}
+
+priv fn Conn.settings(c: Conn) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    push_setting(mut b, SET_MAX_FIELDS, c.cfg.max_fields)
+    if c.cfg.table > 0 {
+        push_setting(mut b, SET_TABLE, c.cfg.table)
+        push_setting(mut b, SET_BLOCKED, c.cfg.blocked)
+    }
+    if c.cfg.server && c.cfg.connect { push_setting(mut b, SET_CONNECT, 1) }
+    if c.cfg.datagrams { push_setting(mut b, SET_DATAGRAM, 1) }
+    if c.cfg.webtransport {
+        for id in [SET_WT_DRAFT2, SET_WT_DRAFT7, SET_WT_DRAFT13, SET_WT_DRAFT15] { push_setting(mut b, id, 1) }
+    }
+    b
+}
+
+priv fn push_setting(mut b: std.bytes.Bytes, id: u64, v: u64) {
+    push_varint(mut b, id)
+    push_varint(mut b, v)
+}
+
+priv fn push_frame(mut b: std.bytes.Bytes, ty: u64, body: [u8]) {
+    push_varint(mut b, ty)
+    push_varint(mut b, body.len)
+    b.push_bytes(body)
+}
+
+pub fn Conn.next_action(mut c: Conn) -> Option<Action> {
+    // Compression state goes out with, or before, what depends on it.
+    if !c.over && c.actions.is_empty() { c.flush_qpack() }
+    c.actions.pop_front()
+}
+
+pub fn Conn.next_event(mut c: Conn) -> Option<Event> {
+    let e = c.events.pop_front()
+    if e is .Some(.Data { stream, bytes }) && bytes.len() > 0 { c.act(.Credit { stream, bytes: bytes.len() }) }
+    e
+}
+
+/// What the peer's settings allow, once they have come.
+pub fn Conn.peer(c: Conn) -> Option<Peer> { if c.settled { .Some(c.peer) } else { .None } }
+
+pub fn Conn.is_over(c: Conn) -> bool { c.over }
+
+/// Requests that have not ended on both sides, with the peer's side for a server.
+pub fn Conn.active(c: Conn) -> u64 {
+    let n: u64 = 0
+    for s in c.streams { if s.id % 4 == 0 { n += 1 } }
+    n
+}
+
+priv fn Conn.act(mut c: Conn, move a: Action) { c.actions.push_back(a) }
+
+priv fn Conn.tell(mut c: Conn, move e: Event) { c.events.push_back(e) }
+
+priv fn Conn.flush_qpack(mut c: Conn) {
+    let enc = c.enc.take()
+    if enc.len() > 0 { c.act(.Write { stream: c.control + 4, bytes: enc, fin: false }) }
+    let dec = c.dec.take()
+    if dec.len() > 0 { c.act(.Write { stream: c.control + 8, bytes: dec, fin: false }) }
+}
+
+/// Ends the connection with an error of our own or the peer's making.
+pub fn Conn.fail_with(mut c: Conn, code: u64, reason: str) {
+    if c.over { return }
+    c.over = true
+    c.act(.Close { code, reason: reason.clone() })
+    c.tell(.Closed { code, reason: reason.clone() })
+}
+
+// ---- streams ----
+
+priv fn Conn.find(c: Conn, stream: u64) -> Option<u64> { c.index.lookup(stream) }
+
+priv fn Conn.add(mut c: Conn, id: u64, kind: Kind) -> u64 {
+    c.index.insert(id, c.streams.len())
+    c.streams.push(Stream { id, kind })
+    c.streams.len() - 1
+}
+
+/// Forgets streams whose halves are both over: this one and those in `done`. Places in the list change, so only calls
+/// from outside end with it.
+priv fn Conn.tidy(mut c: Conn, stream: u64) {
+    c.done.push(stream)
+    let done = std.mem.replace<Vec<u64>>(mut c.done, [])
+    for id in done {
+        let i = c.find(id) ?? continue
+        if !c.streams[i].heard || !c.streams[i].said { continue }
+        let _ = c.index.remove(id)
+        let last = c.streams.len() - 1
+        if i < last { c.index.insert(c.streams[last].id, i) }
+        let _ = c.streams.swap_remove(i) ?? return
+    }
+}
+
+/// Whether the number belongs to our side. Such a stream that we do not know is one that we have forgotten.
+priv fn Conn.ours(c: Conn, stream: u64) -> bool { stream % 2 == (if c.cfg.server { 1 } else { 0 }) }
+
+/// The peer opened a stream, or its first bytes came.
+priv fn Conn.arrive(mut c: Conn, stream: u64) -> u64 {
+    let i = c.add(stream, .Fresh)
+    if stream & 2 != 0 {
+        c.streams[i].said = true
+    } else if c.cfg.server && stream >= c.top { c.top = stream + 4 }
+    i
+}
+
+/// Bytes of a stream, in order; `fin` when they are the last.
+pub fn Conn.receive(mut c: Conn, stream: u64, bytes: [u8], fin: bool) {
+    if c.over { return }
+    if c.find(stream) is .None && c.ours(stream) { return }
+    let i = c.find(stream) ?? c.arrive(stream)
+    if c.streams[i].heard { return }
+    if fin { c.streams[i].fin = true }
+    // The common case, the middle of a body, does not go through the buffer.
+    let at: u64 = 0
+    if c.streams[i].kind is .Message && c.streams[i].buf.is_empty() && c.streams[i].left > 0 {
+        at = std.num.min(c.streams[i].left, bytes.len)
+        c.streams[i].left -= at
+        c.payload(i, bytes[0..at])
+        if c.over { return }
+    }
+    if at < bytes.len || !c.streams[i].buf.is_empty() || fin {
+        c.streams[i].buf.push_bytes(bytes[at..bytes.len])
+        c.work(i)
+    }
+    if !c.over { c.tidy(stream) }
+}
+
+/// Goes through what the stream has buffered, as far as it can.
+priv fn Conn.work(mut c: Conn, i: u64) {
+    let b = std.mem.replace<std.bytes.Bytes>(mut c.streams[i].buf, std.bytes.Bytes.new())
+    let at: u64 = 0
+    loop {
+        if c.over { return }
+        let before = at
+        let more = match c.streams[i].kind {
+            .Fresh => c.classify(i, b.view_of(), mut at)
+            .Control => c.control_frame(i, b.view_of(), mut at)
+            .Encoder => {
+                c.dec.feed(b.view_of()[at..b.len()]) catch { QpackError.Broken | QpackError.TooLarge => { c.fail_with(QPACK_ENCODER_STREAM_ERROR, "bad encoder stream"); return } }
+                at = b.len()
+                c.spent(i, at - before)
+                c.unblock()
+                false
+            }
+            .Decoder => {
+                c.enc.feed(b.view_of()[at..b.len()]) catch { QpackError.Broken | QpackError.TooLarge => { c.fail_with(QPACK_DECODER_STREAM_ERROR, "bad decoder stream"); return } }
+                at = b.len()
+                c.spent(i, at - before)
+                false
+            }
+            .Skip => {
+                at = b.len()
+                c.spent(i, at - before)
+                false
+            }
+            .Message => c.message(i, b.view_of(), mut at)
+            .Waiting { .. } => false
+            .Wt { .. } => {
+                if at < b.len() { c.tell(.Data { stream: c.streams[i].id, bytes: std.slice.to_vec(b.view_of()[at..b.len()]) }) }
+                at = b.len()
+                false
+            }
+        }
+        if !more { break }
+    }
+    if c.over { return }
+    b.consume(at)
+    let rest = b.len()
+    c.streams[i].buf = b
+    if c.streams[i].fin && !c.streams[i].heard { c.finish(i, rest) }
+}
+
+/// Bytes that no event will carry were used.
+priv fn Conn.spent(mut c: Conn, i: u64, n: u64) { if n > 0 { c.act(.Credit { stream: c.streams[i].id, bytes: n }) } }
+
+/// The peer's half ended with `rest` bytes that could not be used.
+priv fn Conn.finish(mut c: Conn, i: u64, rest: u64) {
+    let id = c.streams[i].id
+    match c.streams[i].kind {
+        .Control | .Encoder | .Decoder => { c.fail_with(CLOSED_CRITICAL_STREAM, "a critical stream was closed"); return }
+        .Waiting { .. } => return
+        .Fresh => {
+            // A stream may end before its type (RFC 9114, 6.2); a request may not.
+            if id & 2 == 0 {
+                if rest > 0 { c.fail_with(FRAME_ERROR, "a frame was cut short"); return }
+                if c.cfg.server { c.break_stream(i, REQUEST_INCOMPLETE); return }
+                c.fail_with(STREAM_CREATION_ERROR, "a server opened a request stream")
+                return
+            }
+        }
+        .Skip => ()
+        .Wt { .. } => c.tell(.End { stream: id })
+        .Message => {
+            if c.streams[i].need > 0 { return }
+            if rest > 0 || c.streams[i].left > 0 { c.fail_with(FRAME_ERROR, "a frame was cut short"); return }
+            if c.streams[i].stage == .Head { c.break_stream(i, if c.cfg.server { REQUEST_INCOMPLETE } else { MESSAGE_ERROR }); return }
+            c.streams[i].heard = true
+            if c.streams[i].session { c.end_session(i, 0, ""); return }
+            if !c.length_fits(i, true) { c.break_stream(i, MESSAGE_ERROR); return }
+            c.tell(.End { stream: id })
+            return
+        }
+    }
+    c.streams[i].heard = true
+}
+
+/// Reads the type of a stream that the peer opened.
+priv fn Conn.classify(mut c: Conn, i: u64, b: [u8], mut at: u64) -> bool {
+    let id = c.streams[i].id
+    let next = at
+    let ty = read_varint(b, mut next) ?? return false
+    if id & 2 == 0 {
+        if ty == FRAME_WEBTRANSPORT && c.cfg.webtransport {
+            let session = read_varint(b, mut next) ?? return false
+            c.spent(i, next - at)
+            at = next
+            c.join_session(i, session)
+            return true
+        }
+        if !c.cfg.server { c.fail_with(STREAM_CREATION_ERROR, "a server opened a request stream"); return false }
+        c.streams[i].kind = .Message
+        if c.leaving is .Some(limit) && id >= limit { c.break_stream(i, REQUEST_REJECTED) }
+        return true
+    }
+    if ty == UNI_WEBTRANSPORT && c.cfg.webtransport {
+        let session = read_varint(b, mut next) ?? return false
+        c.spent(i, next - at)
+        at = next
+        c.join_session(i, session)
+        return true
+    }
+    c.spent(i, next - at)
+    at = next
+    match ty {
+        UNI_CONTROL | UNI_ENCODER | UNI_DECODER => {
+            let k: u64 = if ty == UNI_CONTROL { 0 } else { ty - 1 }
+            if c.opened[k] { c.fail_with(STREAM_CREATION_ERROR, "a second critical stream"); return false }
+            c.opened[k] = true
+            c.streams[i].kind = if k == 0 { .Control } else if k == 1 { .Encoder } else { .Decoder }
+        }
+        // We never allow pushes, so any push stream is out of bounds.
+        UNI_PUSH => { c.fail_with(if c.cfg.server { STREAM_CREATION_ERROR } else { ID_ERROR }, "an unexpected push stream"); return false }
+        _ => {
+            c.abort(i, STREAM_CREATION_ERROR)
+            return true
+        }
+    }
+    true
+}
+
+/// Gives up on a stream: both halves are aborted with `code`.
+priv fn Conn.break_stream(mut c: Conn, i: u64, code: u64) {
+    c.abort(i, code)
+    c.tell(.Reset { stream: c.streams[i].id, code })
+}
+
+priv fn Conn.abort(mut c: Conn, i: u64, code: u64) {
+    let id = c.streams[i].id
+    let session = c.streams[i].kind is .Message && c.is_session(i)
+    if !c.streams[i].said {
+        c.streams[i].said = true
+        c.act(.Reset { stream: id, code, keep: c.streams[i].keep })
+    }
+    if !c.streams[i].heard {
+        if c.streams[i].kind is .Message && c.streams[i].stage != .Over { c.dec.cancel(id) }
+        c.streams[i].heard = true
+        if !c.streams[i].fin { c.act(.Stop { stream: id, code }) }
+    }
+    c.spent(i, c.streams[i].buf.len())
+    c.streams[i].buf.clear()
+    c.streams[i].need = 0
+    c.streams[i].kind = .Skip
+    c.streams[i].session = false
+    c.done.push(id)
+    if session { c.drop_session(id) }
+}
+
+/// Whether this is the CONNECT stream of a session, open or not yet.
+priv fn Conn.is_session(c: Conn, i: u64) -> bool { c.streams[i].shape.webtransport || c.streams[i].asked.webtransport }
+
+/// The peer reset its half.
+pub fn Conn.receive_reset(mut c: Conn, stream: u64, code: u64) {
+    if c.over { return }
+    if c.find(stream) is .None && c.ours(stream) { return }
+    let i = c.find(stream) ?? c.arrive(stream)
+    if c.streams[i].heard { return }
+    c.streams[i].heard = true
+    c.streams[i].fin = true
+    c.streams[i].need = 0
+    match c.streams[i].kind {
+        .Control | .Encoder | .Decoder => { c.fail_with(CLOSED_CRITICAL_STREAM, "a critical stream was reset"); return }
+        .Message => {
+            if c.streams[i].stage != .Over { c.dec.cancel(stream) }
+            if c.streams[i].session {
+                c.end_session(i, 0, "the session's stream was reset")
+            } else {
+                c.tell(.Reset { stream, code })
+                if c.is_session(i) { c.drop_session(stream) }
+            }
+        }
+        .Wt { .. } => c.tell(.Reset { stream, code: wt_code(code) })
+        // The application never heard of it, so our half ends here as well.
+        .Fresh | .Waiting { .. } => if !c.streams[i].said {
+            c.streams[i].said = true
+            c.act(.Reset { stream, code: REQUEST_CANCELLED, keep: 0 })
+        }
+        .Skip => ()
+    }
+    c.streams[i].buf.clear()
+    c.tidy(stream)
+}
+
+/// The peer asks us to stop sending. The transport may have reset the stream by itself; another reset does no harm.
+pub fn Conn.receive_stop(mut c: Conn, stream: u64, code: u64) {
+    if c.over { return }
+    let i = c.find(stream) ?? return
+    if c.streams[i].said { return }
+    c.streams[i].said = true
+    let wt = c.streams[i].kind is .Wt { .. }
+    c.act(.Reset { stream, code: if wt { code } else { REQUEST_CANCELLED }, keep: c.streams[i].keep })
+    // A peer that closes a session stops our half too, and that may overtake its close message: wait for that.
+    if !c.streams[i].session { c.tell(.Stopped { stream, code: if wt { wt_code(code) } else { code } }) }
+    c.tidy(stream)
+}
+
+/// Field sections that waited for the table may be decoded now.
+priv fn Conn.unblock(mut c: Conn) {
+    let ids: Vec<u64> = []
+    for s in c.streams { if s.need > 0 && c.dec.ready(s.need) { ids.push(s.id) } }
+    for id in ids {
+        if c.over { return }
+        let i = c.find(id) ?? continue
+        c.streams[i].need = 0
+        c.work(i)
+        c.done.push(id)
+    }
+}
+
+// ---- control stream ----
+
+priv fn Conn.control_frame(mut c: Conn, i: u64, b: [u8], mut at: u64) -> bool {
+    if c.streams[i].left > 0 {
+        let n = std.num.min(c.streams[i].left, b.len - at)
+        c.streams[i].left -= n
+        at += n
+        c.spent(i, n)
+        return c.streams[i].left == 0
+    }
+    let next = at
+    let ty = read_varint(b, mut next) ?? return false
+    let len = read_varint(b, mut next) ?? return false
+    if !c.settled && ty != FRAME_SETTINGS { c.fail_with(MISSING_SETTINGS, "the control stream did not start with SETTINGS"); return false }
+    let known = ty == FRAME_SETTINGS || ty == FRAME_GOAWAY || ty == FRAME_CANCEL_PUSH || ty == FRAME_MAX_PUSH_ID
+    if !known {
+        if ty == FRAME_DATA || ty == FRAME_HEADERS || ty == FRAME_PUSH_PROMISE || reserved(ty) { c.fail_with(FRAME_UNEXPECTED, "a frame that does not belong on the control stream"); return false }
+        c.streams[i].left = len
+        c.spent(i, next - at)
+        at = next
+        return true
+    }
+    if len > 16384 { c.fail_with(EXCESSIVE_LOAD, "a control frame is too large"); return false }
+    if b.len - next < len { return false }
+    let body = b[next..next + len]
+    c.spent(i, next + len - at)
+    at = next + len
+    if ty == FRAME_SETTINGS {
+        if c.settled { c.fail_with(FRAME_UNEXPECTED, "a second SETTINGS"); return false }
+        c.read_settings(body)
+        return !c.over
+    }
+    let k: u64 = 0
+    let id = read_varint(body, mut k) ?? { c.fail_with(FRAME_ERROR, "a control frame without its number"); return false }
+    if k != body.len { c.fail_with(FRAME_ERROR, "a control frame is longer than its number"); return false }
+    match ty {
+        FRAME_GOAWAY => {
+            if !c.cfg.server && id % 4 != 0 || c.peer_leaving is .Some(was) && id > was { c.fail_with(ID_ERROR, "bad number in GOAWAY"); return false }
+            c.peer_leaving = .Some(id)
+            c.tell(.GoAway { id })
+            if !c.cfg.server { c.drop_refused(id) }
+        }
+        FRAME_MAX_PUSH_ID => {
+            if !c.cfg.server { c.fail_with(FRAME_UNEXPECTED, "MAX_PUSH_ID from a server"); return false }
+            if c.max_push is .Some(was) && id < was { c.fail_with(ID_ERROR, "MAX_PUSH_ID went down"); return false }
+            c.max_push = .Some(id)
+        }
+        // CANCEL_PUSH: we neither push nor allow it, so no number is valid.
+        _ => { c.fail_with(ID_ERROR, "CANCEL_PUSH without a push"); return false }
+    }
+    true
+}
+
+/// Frame types of HTTP/2 that HTTP/3 forbids.
+priv fn reserved(ty: u64) -> bool { ty == 0x2 || ty == 0x6 || ty == 0x8 || ty == 0x9 }
+
+priv fn Conn.read_settings(mut c: Conn, b: [u8]) {
+    let at: u64 = 0
+    let seen: Vec<u64> = []
+    let table: u64 = 0
+    let blocked: u64 = 0
+    while at < b.len {
+        let id = read_varint(b, mut at) ?? { c.fail_with(FRAME_ERROR, "SETTINGS was cut short"); return }
+        let v = read_varint(b, mut at) ?? { c.fail_with(FRAME_ERROR, "SETTINGS was cut short"); return }
+        let twice = for s in seen { if s == id { break true } } else { false }
+        let flag = id == SET_CONNECT || id == SET_DATAGRAM
+        if twice || id >= 2 && id <= 5 || flag && v > 1 { c.fail_with(SETTINGS_ERROR, "a setting that is not allowed"); return }
+        seen.push(id)
+        match id {
+            SET_TABLE => table = v
+            SET_BLOCKED => blocked = v
+            SET_MAX_FIELDS => c.peer.max_fields = v
+            SET_CONNECT => c.peer.connect = v == 1
+            SET_DATAGRAM => c.peer.datagrams = v == 1
+            SET_WT_DRAFT2 | SET_WT_DRAFT7 | SET_WT_DRAFT13 => if v > 0 { c.peer.webtransport = true }
+            SET_WT_DRAFT15 => if v > 0 { c.peer.webtransport = true; c.peer.draft15 = true }
+            _ => ()
+        }
+    }
+    if !c.peer.datagrams { c.peer.webtransport = false }
+    c.settled = true
+    c.enc.configure(table, blocked, c.cfg.own_table)
+    c.tell(.Settings { peer: c.peer })
+}
+
+/// Requests that a closing server will not process.
+priv fn Conn.drop_refused(mut c: Conn, id: u64) {
+    let ids: Vec<u64> = []
+    for s in c.streams { if s.id % 4 == 0 && s.id >= id && !(s.kind is .Skip) { ids.push(s.id) } }
+    for stream in ids {
+        let i = c.find(stream) ?? continue
+        if c.streams[i].kind is .Message { c.break_stream(i, REQUEST_REJECTED) }
+    }
+}
+
+// ---- messages from the peer ----
+
+priv fn Conn.message(mut c: Conn, i: u64, b: [u8], mut at: u64) -> bool {
+    if c.streams[i].need > 0 { return false }
+    if c.streams[i].left > 0 {
+        let n = std.num.min(c.streams[i].left, b.len - at)
+        if n == 0 { return false }
+        c.streams[i].left -= n
+        c.payload(i, b[at..at + n])
+        at += n
+        return true
+    }
+    let next = at
+    let ty = read_varint(b, mut next) ?? return false
+    let len = read_varint(b, mut next) ?? return false
+    let server = c.cfg.server
+    match ty {
+        FRAME_DATA => {
+            if c.streams[i].stage != .Body { c.fail_with(FRAME_UNEXPECTED, "DATA out of place"); return false }
+            c.streams[i].data = true
+            c.streams[i].left = len
+        }
+        FRAME_HEADERS => return c.section(i, b, mut at, next, len)
+        FRAME_PUSH_PROMISE => { c.fail_with(if server { FRAME_UNEXPECTED } else { ID_ERROR }, "PUSH_PROMISE without permission"); return false }
+        FRAME_SETTINGS | FRAME_GOAWAY | FRAME_CANCEL_PUSH | FRAME_MAX_PUSH_ID => { c.fail_with(FRAME_UNEXPECTED, "a control frame on a request stream"); return false }
+        _ => {
+            if reserved(ty) { c.fail_with(FRAME_UNEXPECTED, "a frame of HTTP/2"); return false }
+            c.streams[i].data = false
+            c.streams[i].left = len
+        }
+    }
+    c.spent(i, next - at)
+    at = next
+    true
+}
+
+/// Part of a DATA frame, or of a frame to skip.
+priv fn Conn.payload(mut c: Conn, i: u64, b: [u8]) {
+    if !c.streams[i].data { c.spent(i, b.len); return }
+    if b.len == 0 { return }
+    if c.cfg.server && c.streams[i].shape.webtransport && !c.streams[i].session {
+        // Capsules may come before the session is accepted.
+        c.spent(i, b.len)
+        c.streams[i].capsule.push_bytes(b)
+        if c.streams[i].capsule.len() > CAPSULE_MAX { c.break_stream(i, EXCESSIVE_LOAD) }
+        return
+    }
+    if c.streams[i].session { c.spent(i, b.len); c.capsules(i, b); return }
+    c.streams[i].got += b.len
+    if !c.length_fits(i, false) { c.spent(i, b.len); c.break_stream(i, MESSAGE_ERROR); return }
+    c.tell(.Data { stream: c.streams[i].id, bytes: std.slice.to_vec(b) })
+}
+
+/// Whether the body agrees with content-length so far, or at its end.
+priv fn Conn.length_fits(c: Conn, i: u64, whole: bool) -> bool {
+    let shape = c.streams[i].shape
+    let .Some(want) = shape.length else { return true }
+    let got = c.streams[i].got
+    if shape.tunnel { return true }
+    if c.streams[i].asked.head || shape.status == 304 || shape.status == 204 { return got == 0 }
+    if whole { got == want } else { got <= want }
+}
+
+/// A HEADERS frame whose payload is `len` bytes from `next`.
+priv fn Conn.section(mut c: Conn, i: u64, b: [u8], mut at: u64, next: u64, len: u64) -> bool {
+    let stage = c.streams[i].stage
+    // Only DATA may follow in a tunnel (RFC 9114, 4.4).
+    if stage == .Over || stage == .Body && c.streams[i].shape.tunnel { c.fail_with(FRAME_UNEXPECTED, "HEADERS out of place"); return false }
+    // A section never grows by more than a few bytes when coded.
+    if len > c.cfg.max_fields + 64 { c.too_large(i); return true }
+    if b.len - next < len { return false }
+    let id = c.streams[i].id
+    let decoded: Result<Option<Vec<Field>>, QpackError> = try { .Ok(c.dec.section(id, b[next..next + len], c.cfg.max_fields)?) } catch { e => .Err(e) }
+    let fields = match decoded {
+        .Ok(.Some(fields)) => fields
+        .Ok(.None) => {
+            let waiting: u64 = 1
+            for s in c.streams { if s.need > 0 { waiting += 1 } }
+            if waiting > c.cfg.blocked { c.fail_with(QPACK_DECOMPRESSION_FAILED, "too many blocked streams"); return false }
+            c.streams[i].need = c.dec.needed()
+            return false
+        }
+        .Err(.TooLarge) => { c.too_large(i); return true }
+        .Err(.Broken) => { c.fail_with(QPACK_DECOMPRESSION_FAILED, "cannot decode a field section"); return false }
+    }
+    c.spent(i, next + len - at)
+    at = next + len
+    c.headers(i, fields)
+    true
+}
+
+priv fn Conn.too_large(mut c: Conn, i: u64) { c.break_stream(i, EXCESSIVE_LOAD) }
+
+priv fn Conn.headers(mut c: Conn, i: u64, move fields: Vec<Field>) {
+    let id = c.streams[i].id
+    if c.streams[i].stage == .Body {
+        check_trailers(fields) catch { Malformed {} => { c.break_stream(i, MESSAGE_ERROR); return } }
+        c.streams[i].stage = .Over
+        c.tell(.Headers { stream: id, head: .Trailers, fields })
+        return
+    }
+    let read: Result<Shape, Malformed> = try { .Ok(if c.cfg.server { check_request(fields)? } else { check_response(fields)? }) } catch { e => .Err(e) }
+    let .Ok(shape) = read else { c.break_stream(i, MESSAGE_ERROR); return }
+    if c.cfg.server {
+        if find_field(fields, ":protocol") is .Some(_) && !c.cfg.connect { c.break_stream(i, MESSAGE_ERROR); return }
+        c.streams[i].shape = shape
+        c.streams[i].stage = .Body
+        c.tell(.Headers { stream: id, head: .Request, fields })
+        return
+    }
+    if shape.status < 200 { c.tell(.Headers { stream: id, head: .Interim, fields }); return }
+    let good = shape.status < 300
+    let asked = c.streams[i].asked
+    c.streams[i].shape = Shape { tunnel: asked.tunnel && good, ..shape }
+    c.streams[i].stage = .Body
+    c.tell(.Headers { stream: id, head: .Response, fields })
+    if asked.webtransport { if good { c.begin_session(i) } else { c.drop_session(id) } }
+}
+
+// ---- messages to the peer ----
+
+/// Sends a request and gives its stream. With `fin` it has no body and no trailers.
+///
+/// Extended CONNECT is a request with `:protocol`; for WebTransport use [[Conn.connect_session]].
+pub fn Conn.request(mut c: Conn, fields: Vec<Field>, fin: bool) -> u64 fails { Refused } {
+    if c.cfg.server { fail Refused.NotAllowed }
+    if c.over || c.peer_leaving is .Some(_) { fail Refused.Closing }
+    let shape = try { check_request(fields)? } catch { Malformed {} => fail Refused.Malformed }
+    if find_field(fields, ":protocol") is .Some(_) && !(c.settled && c.peer.connect) { fail Refused.NotAllowed }
+    if fields_size(fields) > c.peer.max_fields { fail Refused.TooLarge }
+    let id = c.next_bidi
+    c.next_bidi += 4
+    let i = c.add(id, .Message)
+    c.streams[i].asked = shape
+    c.act(.Open { stream: id, bidi: true })
+    c.send_section(i, fields, fin)
+    id
+}
+
+/// Sends a response, or an interim one if its status is 1xx.
+pub fn Conn.respond(mut c: Conn, stream: u64, fields: Vec<Field>, fin: bool) fails { Refused } {
+    let i = c.writable(stream, .Head)?
+    if !c.cfg.server { fail Refused.NotAllowed }
+    let shape = try { check_response(fields)? } catch { Malformed {} => fail Refused.Malformed }
+    if fields_size(fields) > c.peer.max_fields { fail Refused.TooLarge }
+    if shape.status < 200 {
+        if fin { fail Refused.Malformed }
+        c.send_section(i, fields, false)
+        c.streams[i].out = .Head
+        return
+    }
+    if c.streams[i].shape.webtransport {
+        if shape.status < 300 { fail Refused.NotAllowed }
+        c.drop_session(stream)
+    }
+    c.send_section(i, fields, fin)
+    c.tidy(stream)
+}
+
+/// Sends part of a body, or bytes of a tunnel or of a WebTransport stream.
+pub fn Conn.send(mut c: Conn, stream: u64, bytes: [u8], fin: bool) fails { Refused } {
+    if c.over { fail Refused.Closing }
+    let i = c.find(stream) ?? fail Refused.NoStream
+    if c.streams[i].said { fail Refused.NoStream }
+    if c.streams[i].kind is .Wt { .. } {
+        c.write(i, std.slice.to_vec(bytes), fin)
+        c.tidy(stream)
+        return
+    }
+    let _ = c.writable(stream, .Body)?
+    if c.streams[i].session { fail Refused.NotAllowed }
+    let b = std.bytes.Bytes.with_capacity(bytes.len + 16)
+    if bytes.len > 0 { push_frame(mut b, FRAME_DATA, bytes) }
+    c.write(i, b.into_vec(), fin)
+    c.tidy(stream)
+}
+
+/// Ends our message with trailers.
+pub fn Conn.trailers(mut c: Conn, stream: u64, fields: Vec<Field>) fails { Refused } {
+    let i = c.writable(stream, .Body)?
+    let tunnel = if c.cfg.server { c.streams[i].shape.tunnel } else { c.streams[i].asked.tunnel }
+    if tunnel { fail Refused.NotAllowed }
+    check_trailers(fields) catch { Malformed {} => fail Refused.Malformed }
+    if fields_size(fields) > c.peer.max_fields { fail Refused.TooLarge }
+    c.send_section(i, fields, true)
+    c.tidy(stream)
+}
+
+/// Aborts both halves. The code for a WebTransport stream is the application's, for others one of HTTP/3's.
+pub fn Conn.cancel(mut c: Conn, stream: u64, code: u64) {
+    if c.over { return }
+    let i = c.find(stream) ?? return
+    let wire = if c.streams[i].kind is .Wt { .. } { wt_wire(code) } else { code }
+    c.abort(i, wire)
+    c.tidy(stream)
+}
+
+/// Announces that the connection will close: a server takes no new requests, a client no pushes. Close the transport
+/// when [[Conn.active]] is 0.
+pub fn Conn.shutdown(mut c: Conn) {
+    if c.over || c.leaving is .Some(_) { return }
+    let id = if c.cfg.server { c.top } else { 0 }
+    c.leaving = .Some(id)
+    let body = std.bytes.Bytes.new()
+    push_varint(mut body, id)
+    let b = std.bytes.Bytes.new()
+    push_frame(mut b, FRAME_GOAWAY, body.view_of())
+    c.act(.Write { stream: c.control, bytes: b.into_vec(), fin: false })
+}
+
+priv fn Conn.writable(c: Conn, stream: u64, stage: Stage) -> u64 fails { Refused } {
+    if c.over { fail Refused.Closing }
+    let i = c.find(stream) ?? fail Refused.NoStream
+    if c.streams[i].said { fail Refused.NoStream }
+    if !(c.streams[i].kind is .Message) || c.streams[i].out != stage { fail Refused.Malformed }
+    // The peer's request comes before our response.
+    if c.cfg.server && c.streams[i].stage == .Head { fail Refused.Malformed }
+    i
+}
+
+priv fn Conn.send_section(mut c: Conn, i: u64, fields: Vec<Field>, fin: bool) {
+    let section = std.bytes.Bytes.new()
+    c.enc.encode(c.streams[i].id, fields, mut section)
+    c.flush_qpack()
+    let b = std.bytes.Bytes.with_capacity(section.len() + 10)
+    push_frame(mut b, FRAME_HEADERS, section.view_of())
+    c.streams[i].out = .Body
+    c.write(i, b.into_vec(), fin)
+}
+
+priv fn Conn.write(mut c: Conn, i: u64, move bytes: Vec<u8>, fin: bool) {
+    if fin { c.streams[i].said = true }
+    if bytes.len() > 0 || fin { c.act(.Write { stream: c.streams[i].id, bytes, fin }) }
+}
+
+// ---- datagrams ----
+
+/// A QUIC datagram came.
+pub fn Conn.receive_datagram(mut c: Conn, b: [u8]) {
+    if c.over || !c.cfg.datagrams { return }
+    let at: u64 = 0
+    let quarter = read_varint(b, mut at) ?? { c.fail_with(DATAGRAM_ERROR, "a datagram without its stream"); return }
+    if quarter > VARINT_MAX / 4 { c.fail_with(DATAGRAM_ERROR, "a datagram for an impossible stream"); return }
+    // It may be early or late: then it is lost, as datagrams are.
+    let i = c.find(quarter * 4) ?? return
+    if !(c.streams[i].kind is .Message) || c.streams[i].stage == .Head || c.streams[i].heard { return }
+    c.tell(.Datagram { stream: quarter * 4, bytes: std.slice.to_vec(b[at..b.len]) })
+}
+
+/// Sends a datagram that belongs to a request, a tunnel or a WebTransport session. It may be lost.
+pub fn Conn.send_datagram(mut c: Conn, stream: u64, bytes: [u8]) fails { Refused } {
+    if c.over { fail Refused.Closing }
+    let i = c.find(stream) ?? fail Refused.NoStream
+    if c.streams[i].said || !(c.streams[i].kind is .Message) || c.streams[i].out == .Head { fail Refused.NoStream }
+    if !c.cfg.datagrams || !c.peer.datagrams { fail Refused.NotAllowed }
+    let b = std.bytes.Bytes.with_capacity(bytes.len + 8)
+    push_varint(mut b, stream / 4)
+    b.push_bytes(bytes)
+    c.act(.Datagram { bytes: b.into_vec() })
+}
+
+// ---- WebTransport ----
+
+/// Asks for a WebTransport session; the answer is `Event.Session`, or a response with another status.
+/// One session at a time fits in a connection.
+pub fn Conn.connect_session(mut c: Conn, authority: str, path: str, more: Vec<Field>) -> u64 fails { Refused } {
+    if !c.cfg.webtransport || !c.settled || !c.peer.webtransport || c.session is .Some(_) { fail Refused.NotAllowed }
+    let fields: Vec<Field> = [
+        field(":method", "CONNECT"), field(":protocol", if c.peer.draft15 { "webtransport-h3" } else { "webtransport" }),
+        field(":scheme", "https"), field(":authority", authority), field(":path", path),
+    ]
+    if !c.peer.draft15 { fields.push(field("sec-webtransport-http3-draft02", "1")) }
+    for f in more { fields.push(f.clone()) }
+    let id = c.request(fields, false)?
+    c.session = .Some(id)
+    id
+}
+
+/// Whether the request on this stream asks for a WebTransport session.
+pub fn Conn.wants_session(c: Conn, stream: u64) -> bool {
+    let i = c.find(stream) ?? return false
+    c.cfg.server && c.cfg.webtransport && c.streams[i].shape.webtransport && c.streams[i].out == .Head && !c.streams[i].heard && !c.streams[i].said
+}
+
+/// Accepts the session that a client asked for. To refuse, respond with another status.
+pub fn Conn.accept_session(mut c: Conn, stream: u64, more: Vec<Field>) fails { Refused } {
+    let i = c.writable(stream, .Head)?
+    if !c.wants_session(stream) || c.session is .Some(_) { fail Refused.NotAllowed }
+    let fields: Vec<Field> = [field(":status", "200"), field("sec-webtransport-http3-draft", "draft02")]
+    for f in more { fields.push(f.clone()) }
+    let _ = try { check_response(fields)? } catch { Malformed {} => fail Refused.Malformed }
+    c.send_section(i, fields, false)
+    c.session = .Some(stream)
+    c.begin_session(i)
+    c.capsules(i, [])
+    c.tidy(stream)
+}
+
+priv fn Conn.begin_session(mut c: Conn, i: u64) {
+    let session = c.streams[i].id
+    c.streams[i].session = true
+    c.tell(.Session { session })
+    let ids: Vec<u64> = []
+    for s in c.streams { if s.kind is .Waiting { session: want } && want == session { ids.push(s.id) } }
+    for id in ids {
+        let k = c.find(id) ?? continue
+        c.admit(k, session)
+        c.work(k)
+        c.done.push(id)
+    }
+}
+
+/// A stream of the peer names its session.
+priv fn Conn.join_session(mut c: Conn, i: u64, session: u64) {
+    if session % 4 != 0 { c.fail_with(ID_ERROR, "a session that is not a request"); return }
+    if c.find(session) is .Some(k) {
+        if c.streams[k].session { c.admit(i, session); return }
+        let asks = if c.cfg.server { c.streams[k].kind is .Fresh || c.streams[k].stage == .Head || c.wants_session(session) } else { c.streams[k].asked.webtransport && c.streams[k].stage == .Head }
+        if !asks { c.abort(i, WT_SESSION_GONE); return }
+    } else if !c.cfg.server || session < c.top { c.abort(i, WT_SESSION_GONE); return }
+    let waiting: u64 = 0
+    for s in c.streams { if s.kind is .Waiting { .. } { waiting += 1 } }
+    if waiting >= WAITING_MAX { c.abort(i, WT_BUFFERED_STREAM_REJECTED); return }
+    c.streams[i].kind = .Waiting { session }
+}
+
+priv fn Conn.admit(mut c: Conn, i: u64, session: u64) {
+    c.streams[i].kind = .Wt { session }
+    let id = c.streams[i].id
+    c.tell(.SessionStream { session, stream: id, bidi: id & 2 == 0 })
+}
+
+/// Opens a stream in the session. Write to it with [[Conn.send]].
+pub fn Conn.open_stream(mut c: Conn, session: u64, bidi: bool) -> u64 fails { Refused } {
+    if c.over { fail Refused.Closing }
+    let s = c.find(session) ?? fail Refused.NoStream
+    if !c.streams[s].session { fail Refused.NoStream }
+    let id = if bidi { c.next_bidi } else { c.next_uni }
+    if bidi { c.next_bidi += 4 } else { c.next_uni += 4 }
+    let i = c.add(id, .Wt { session })
+    let b = std.bytes.Bytes.new()
+    push_varint(mut b, if bidi { FRAME_WEBTRANSPORT } else { UNI_WEBTRANSPORT })
+    push_varint(mut b, session)
+    c.streams[i].keep = b.len()
+    if !bidi { c.streams[i].heard = true }
+    c.act(.Open { stream: id, bidi })
+    c.write(i, b.into_vec(), false)
+    id
+}
+
+/// Closes the session and everything in it. `reason` is cut to 1024 bytes.
+pub fn Conn.close_session(mut c: Conn, session: u64, code: u32, reason: str) fails { Refused } {
+    if c.over { fail Refused.Closing }
+    let i = c.find(session) ?? fail Refused.NoStream
+    if !c.streams[i].session { fail Refused.NoStream }
+    let text: [u8] = reason
+    let n = std.num.min(text.len, 1024)
+    // Not in the middle of a character.
+    while n < text.len && n > 0 && text[n] & 0xc0 == 0x80 { n -= 1 }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_be(code)
+    body.push_bytes(text[0..n])
+    let capsule = std.bytes.Bytes.new()
+    push_frame(mut capsule, CAPSULE_CLOSE, body.view_of())
+    let b = std.bytes.Bytes.new()
+    push_frame(mut b, FRAME_DATA, capsule.view_of())
+    c.streams[i].session = false
+    if !c.streams[i].said { c.write(i, b.into_vec(), true) }
+    // The peer has nothing more to say that we would listen to.
+    if !c.streams[i].heard {
+        c.streams[i].kind = .Skip
+        c.streams[i].heard = true
+        c.dec.cancel(session)
+        c.act(.Stop { stream: session, code: WT_SESSION_GONE })
+    }
+    c.drop_session(session)
+    c.tidy(session)
+}
+
+/// The peer ended the session.
+priv fn Conn.end_session(mut c: Conn, i: u64, code: u64, reason: str) {
+    let session = c.streams[i].id
+    c.streams[i].session = false
+    if !c.streams[i].said { c.write(i, [], true) }
+    c.tell(.SessionEnded { session, code, reason: reason.clone() })
+    c.drop_session(session)
+}
+
+/// Aborts the streams of a session that is over.
+priv fn Conn.drop_session(mut c: Conn, session: u64) {
+    if c.session is .Some(open) && open == session { c.session = .None }
+    let ids: Vec<u64> = []
+    for s in c.streams {
+        let of: Option<u64> = match s.kind { .Wt { session: of } | .Waiting { session: of } => .Some(of), _ => .None }
+        if of is .Some(x) && x == session { ids.push(s.id) }
+    }
+    for id in ids {
+        let i = c.find(id) ?? continue
+        c.abort(i, WT_SESSION_GONE)
+    }
+}
+
+/// Bytes of the capsules on a session's CONNECT stream (RFC 9297, 3.2).
+priv fn Conn.capsules(mut c: Conn, i: u64, b: [u8]) {
+    let from = std.num.min(c.streams[i].capsule_skip, b.len)
+    c.streams[i].capsule_skip -= from
+    c.streams[i].capsule.push_bytes(b[from..b.len])
+    let buf = std.mem.replace<std.bytes.Bytes>(mut c.streams[i].capsule, std.bytes.Bytes.new())
+    let at: u64 = 0
+    loop {
+        let next = at
+        let ty = read_varint(buf.view_of(), mut next) ?? break
+        let len = read_varint(buf.view_of(), mut next) ?? break
+        let have = buf.len() - next
+        if ty != CAPSULE_CLOSE && ty != CAPSULE_DATAGRAM {
+            let n = std.num.min(len, have)
+            c.streams[i].capsule_skip = len - n
+            at = next + n
+            continue
+        }
+        if ty == CAPSULE_CLOSE && (len < 4 || len > 1028) || len > CAPSULE_MAX { c.bad_capsule(i); return }
+        if have < len { break }
+        let body = buf.view_of()[next..next + len]
+        at = next + len
+        if ty == CAPSULE_DATAGRAM {
+            c.tell(.Datagram { stream: c.streams[i].id, bytes: std.slice.to_vec(body) })
+            continue
+        }
+        let code = std.bytes.load_u32_be(body, 0).to_u64()
+        let reason = std.text.from_utf8_lossy(body[4..body.len])
+        c.end_session(i, code, reason)
+        // Only the end of the stream may follow.
+        if !c.streams[i].heard { c.streams[i].kind = .Skip }
+        return
+    }
+    buf.consume(at)
+    c.streams[i].capsule = buf
+}
+
+priv fn Conn.bad_capsule(mut c: Conn, i: u64) {
+    let session = c.streams[i].id
+    c.abort(i, MESSAGE_ERROR)
+    c.tell(.SessionEnded { session, code: 0, reason: "a malformed capsule" })
+}
+
+priv fn wt_wire(code: u64) -> u64 { WT_FIRST + code + code / 30 }
+
+/// The application's code, or the code itself if it is outside the range.
+priv fn wt_code(wire: u64) -> u64 {
+    if wire < WT_FIRST || wire > WT_LAST || (wire - 0x21) % 31 == 0 { return wire }
+    let n = wire - WT_FIRST
+    n - n / 31
+}

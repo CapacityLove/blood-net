@@ -1,0 +1,6 @@
+/// HTTP/3 without I/O (RFC 9114): QPACK, HTTP Datagrams, Extended CONNECT and WebTransport, client and server.
+Package {
+    name: "h3"
+    src: "src"
+    caps: []
+}

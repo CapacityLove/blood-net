@@ -1,0 +1,166 @@
+/// One command a line, words split by spaces, bytes in hex ("-" for none). Every command is answered by lines and a ".".
+/// Fields are `name=value` in hex, joined by commas, with a "!" in front of a secret one.
+namespace h3drive
+
+@derive(Copy, std.Show)
+priv struct BadCommand {}
+
+priv struct Drive {
+    /// None or one.
+    priv conns: Vec<h3.Conn> = []
+    priv enc: h3.QpackEncoder
+    priv dec: h3.QpackDecoder
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let d = Drive { enc: h3.QpackEncoder.new(), dec: h3.QpackDecoder.new(0) }
+    let held = std.bytes.Bytes.new()
+    loop {
+        let chunk = std.bytes.Bytes.with_capacity(65536)
+        let n = std.sys.Stdio.read_in(mut chunk) catch { e => { std.sys.Stdio.eprintln("read: ${e}"); return 1 } }
+        if n == 0 { return 0 }
+        let from = held.len()
+        held.push_bytes(chunk.view_of())
+        let done: u64 = 0
+        let out = std.bytes.Bytes.new()
+        for i in from..held.len() {
+            if held.byte(i) != 10 { continue }
+            let line = std.text.from_utf8_lossy(held.view_of()[done..i])
+            done = i + 1
+            d.command(line, mut out) catch { BadCommand {} => { std.sys.Stdio.eprintln("bad command: ${line}"); return 1 } }
+            out.push_str(".\n")
+        }
+        held.consume(done)
+        std.sys.Stdio.write_out(out.into_str_lossy()) catch { e => { std.sys.Stdio.eprintln("write: ${e}"); return 1 } }
+    }
+}
+
+priv fn hex(b: [u8]) -> str { if b.len == 0 { "-" } else { std.enc.hex_str(b) } }
+
+priv fn unhex(s: str) -> Vec<u8> fails { BadCommand } {
+    if s == "-" { return [] }
+    std.enc.hex_decode_vec(s) catch { _ => fail BadCommand {} }
+}
+
+priv fn number(s: str) -> u64 fails { BadCommand } { std.num.parse_u64(s) catch { _ => fail BadCommand {} } }
+
+priv fn fields_of(s: str) -> Vec<h3.Field> fails { BadCommand } {
+    let out: Vec<h3.Field> = []
+    if s == "-" { return out }
+    for part in s.split(",") {
+        let secret = part.starts_with("!")
+        let pair = (part.strip_prefix("!") ?? part.clone()).split("=")
+        out.push(h3.Field { name: std.text.from_utf8_lossy(unhex(pair[0])?.view_of()), value: std.text.from_utf8_lossy(unhex(pair[1])?.view_of()), secret })
+    }
+    out
+}
+
+priv fn show(fields: Vec<h3.Field>) -> str {
+    let out = std.bytes.Bytes.new()
+    for f in fields {
+        if out.len() > 0 { out.push_str(",") }
+        if f.secret { out.push_str("!") }
+        out.push_str(hex(f.name))
+        out.push_str("=")
+        out.push_str(hex(f.value))
+    }
+    if out.is_empty() { "-" } else { out.into_str_lossy() }
+}
+
+priv fn Drive.command(mut d: Drive, line: str, mut out: std.bytes.Bytes) fails { BadCommand } {
+    let w = line.split(" ")
+    match w[0] {
+        "qnew" => { d.enc = h3.QpackEncoder.new(); d.enc.configure(number(w[1])?, number(w[2])?, number(w[3])?) }
+        "qencode" => {
+            let b = std.bytes.Bytes.new()
+            d.enc.encode(number(w[1])?, fields_of(w[2])?, mut b)
+            out.push_str("${hex(d.enc.take().view_of())} ${hex(b.view_of())}\n")
+        }
+        "qfeed" => { let bytes = unhex(w[1])?; d.enc.feed(bytes.view_of()) catch { e => out.push_str("error ${e}\n") } }
+        "dnew" => d.dec = h3.QpackDecoder.new(number(w[1])?)
+        "dfeed" => { let bytes = unhex(w[1])?; d.dec.feed(bytes.view_of()) catch { e => out.push_str("error ${e}\n") } }
+        "dsection" => {
+            let (stream, bytes) = (number(w[1])?, unhex(w[2])?)
+            try {
+                match d.dec.section(stream, bytes.view_of(), 65536)? {
+                    .Some(f) => out.push_str("fields ${show(f)}\n")
+                    .None => out.push_str("blocked\n")
+                }
+            } catch { e => out.push_str("error ${e}\n") }
+        }
+        "dtake" => out.push_str("${hex(d.dec.take().view_of())}\n")
+        "new" => {
+            d.conns.clear()
+            d.conns.push(h3.Conn.new(h3.Config { server: w[1] == "server", webtransport: w[2] == "1" }))
+        }
+        _ => conn_command(mut d.conns[0], w, mut out)?
+    }
+    if d.conns.len() > 0 { report(mut d.conns[0], mut out) }
+}
+
+priv fn conn_command(mut c: h3.Conn, w: Vec<str>, mut out: std.bytes.Bytes) fails { BadCommand } {
+    try {
+        match w[0] {
+            "receive" => c.receive(number(w[1])?, unhex(w[3])?.view_of(), w[2] == "1")
+            "reset" => c.receive_reset(number(w[1])?, number(w[2])?)
+            "stop" => c.receive_stop(number(w[1])?, number(w[2])?)
+            "datagram" => c.receive_datagram(unhex(w[1])?.view_of())
+            "request" => out.push_str("= ${c.request(fields_of(w[2])?, w[1] == "1")?}\n")
+            "respond" => c.respond(number(w[1])?, fields_of(w[3])?, w[2] == "1")?
+            "send" => c.send(number(w[1])?, unhex(w[3])?.view_of(), w[2] == "1")?
+            "trailers" => c.trailers(number(w[1])?, fields_of(w[2])?)?
+            "cancel" => c.cancel(number(w[1])?, number(w[2])?)
+            "shutdown" => c.shutdown()
+            "send_datagram" => c.send_datagram(number(w[1])?, unhex(w[2])?.view_of())?
+            "connect_session" => out.push_str("= ${c.connect_session(w[1], w[2], [])?}\n")
+            "accept_session" => c.accept_session(number(w[1])?, [])?
+            "open_stream" => out.push_str("= ${c.open_stream(number(w[1])?, w[2] == "1")?}\n")
+            "close_session" => c.close_session(number(w[1])?, number(w[2])?.to_u32(), w[3])?
+            "active" => out.push_str("= ${c.active()}\n")
+            _ => fail BadCommand {}
+        }
+    } catch {
+        BadCommand {} => fail BadCommand {}
+        h3.Refused.Malformed => out.push_str("refused malformed\n")
+        h3.Refused.TooLarge => out.push_str("refused too large\n")
+        h3.Refused.Closing => out.push_str("refused closing\n")
+        h3.Refused.NotAllowed => out.push_str("refused not allowed\n")
+        h3.Refused.NoStream => out.push_str("refused no stream\n")
+    }
+}
+
+priv fn part(head: h3.Head) -> str {
+    match head { .Request => "request", .Response => "response", .Interim => "interim", .Trailers => "trailers" }
+}
+
+priv fn report(mut c: h3.Conn, mut out: std.bytes.Bytes) {
+    while c.next_event() is .Some(e) {
+        let line = match e {
+            .Settings { peer } => "settings ${peer.datagrams} ${peer.connect} ${peer.webtransport}"
+            .Headers { stream, head, fields } => "headers ${stream} ${part(head)} ${show(fields)}"
+            .Data { stream, bytes } => "data ${stream} ${hex(bytes.view_of())}"
+            .End { stream } => "end ${stream}"
+            .Reset { stream, code } => "was_reset ${stream} ${code}"
+            .Stopped { stream, code } => "stopped ${stream} ${code}"
+            .Datagram { stream, bytes } => "got_datagram ${stream} ${hex(bytes.view_of())}"
+            .GoAway { id } => "goaway ${id}"
+            .Session { session } => "session ${session}"
+            .SessionStream { session, stream, bidi } => "session_stream ${session} ${stream} ${bidi}"
+            .SessionEnded { session, code, reason } => "session_ended ${session} ${code} ${hex(reason)}"
+            .Closed { code, reason } => "closed ${code} ${hex(reason)}"
+        }
+        out.push_str("< ${line}\n")
+    }
+    while c.next_action() is .Some(a) {
+        let line = match a {
+            .Open { stream, bidi } => "open ${stream} ${bidi}"
+            .Write { stream, bytes, fin } => "write ${stream} ${fin} ${hex(bytes.view_of())}"
+            .Reset { stream, code, keep } => "reset ${stream} ${code} ${keep}"
+            .Stop { stream, code } => "stop ${stream} ${code}"
+            .Datagram { bytes } => "datagram ${hex(bytes.view_of())}"
+            .Credit { stream, bytes } => "credit ${stream} ${bytes}"
+            .Close { code, reason } => "close ${code} ${hex(reason)}"
+        }
+        out.push_str("> ${line}\n")
+    }
+}
