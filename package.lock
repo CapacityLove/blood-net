@@ -1,0 +1,14 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "vtls"
+      url: "https://github.com/CapacityLove/blood-rtc"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "6dbfac4862a306296906880d56773d486a8f2301"
+      hash: "blake3:f0aa272822034a12cc948ac0f9685bfda32053c2e2ab840a0bfa7b29752babad"
+      path: "vtls"
+      caps: [.Fs]
+    }
+  ]
+}

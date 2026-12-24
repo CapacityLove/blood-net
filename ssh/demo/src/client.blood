@@ -1,0 +1,387 @@
+/// The client: run a command, copy files, work with a remote directory.
+namespace sshdemo
+
+struct Target {
+    addr: std.sys.SocketAddr
+    host: str
+    port: u16
+    user: str
+    keys: Vec<str>
+    known_hosts: str
+    accept_new: bool
+    options: ssh.Options
+    verbose: bool
+}
+
+/// Why the client gave up.
+struct Trouble { why: str }
+
+fn trouble(e: std.sys.IoError) -> Trouble { Trouble { why: "$e" } }
+
+struct Remote { link: Link, poller: std.sys.Poller, verbose: bool, rekeys: u64 = 0 }
+
+/// Sends, waits up to a second and receives.
+fn Remote.turn(mut r: Remote) needs { std.sys.Net, std.sys.Poll } {
+    r.link.flush(mut r.poller)
+    let ready: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut r.poller, mut ready, .Some(1_000 * MS)) ?? 0
+    if ready.is_empty() { return }
+    r.link.pull()
+    r.link.flush(mut r.poller)
+}
+
+/// Connects, checks the host key against known_hosts and logs in.
+fn connect(t: Target) -> Remote needs { std.sys.Host } fails { Trouble } {
+    let keys: Vec<ssh.PrivateKey> = []
+    for path in t.keys {
+        let text = std.sys.Fs.read_text(path) catch { _ => fail Trouble { why: "cannot read $path" } }
+        keys.push(ssh.PrivateKey.from_openssh(text) catch { e => fail Trouble { why: "$path: $e" } })
+    }
+    let known = if t.known_hosts == "" { "" } else { std.sys.Fs.read_text(t.known_hosts) ?? "" }
+    let password: Option<str> = try { .Some(std.os.env("SSHDEMO_PASSWORD")?) } catch { std.NotFound { .. } => .None }
+    let config = ssh.ClientConfig { user: t.user.clone(), keys, password, host_kinds: ssh.known_kinds(known, t.host, t.port), options: t.options.clone() }
+    let start = seed() catch { std.os.Errno { .. } => fail Trouble { why: "no random numbers" } }
+    let fd = std.sys.Net.connect(t.addr, .None) catch { e => fail trouble(e) }
+    let poller = std.sys.Poll.open() catch { e => {
+        std.sys.Net.close_quiet(move fd)
+        fail trouble(e)
+    } }
+    let l = link(mut poller, 0, move fd, ssh.Conn.client(config, start))
+    let r = Remote { link: l, poller, verbose: t.verbose }
+    let problem: Option<str> = .None
+    let ready = false
+    while !ready && problem is .None {
+        r.turn()
+        while r.link.conn.poll() is .Some(e) {
+            match e {
+                .HostKey { key } => {
+                    let trust = ssh.known_host(known, t.host, t.port, key)
+                    let yes = trust is .Known || trust is .Unknown && t.accept_new
+                    if yes && trust is .Unknown && t.known_hosts != "" {
+                        std.sys.Fs.write_atomic(t.known_hosts, "$known${ssh.known_host_line(t.host, t.port, key)}") ?? ()
+                    }
+                    if !yes { std.sys.Stdio.eprintln("host key ${key.fingerprint()}: $trust") }
+                    r.link.conn.trust(yes)
+                }
+                .Banner { text } => std.sys.Stdio.eprintln(text.trim())
+                .Ready => ready = true
+                .Ended { why, .. } => problem = .Some(why)
+                _ => ()
+            }
+        }
+    }
+    r.link.flush(mut r.poller)
+    if problem is .Some(why) {
+        (move r).leave()
+        fail Trouble { why }
+    }
+    if t.verbose {
+        let (kex, cipher) = r.link.conn.algorithms()
+        std.sys.Stdio.eprintln("kex $kex, cipher $cipher")
+    }
+    r
+}
+
+fn Remote.leave(move r: Remote) needs { std.sys.Host } {
+    let Remote { link, poller, verbose, rekeys } = move r
+    if verbose { std.sys.Stdio.eprintln("rekeys $rekeys") }
+    link.conn.close()
+    link.flush(mut poller)
+    (move link).shut(mut poller)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// Runs a command with `input` as its stdin; answers its exit code.
+fn Remote.exec(mut r: Remote, command: str, env: Vec<(str, str)>, input: [u8]) -> u8 needs { std.sys.Host } fails { Trouble } {
+    let id = r.link.conn.open()
+    let at: u64 = 0
+    let running = false
+    let code: u8 = 255
+    loop {
+        r.turn()
+        while r.link.conn.poll() is .Some(e) {
+            match e {
+                .Opened { .. } => {
+                    for v in env { let _ = r.link.conn.request(id, ssh.Ask.Env { name: v.0.clone(), value: v.1.clone() }) }
+                    let _ = r.link.conn.request(id, if command == "" { ssh.Ask.Shell } else { ssh.Ask.Exec { command: command.clone() } })
+                }
+                .Refused { .. } => fail Trouble { why: "the server refused a session" }
+                .Answered { ok, .. } => {
+                    if !ok { fail Trouble { why: "the server refused the command" } }
+                    running = true
+                }
+                .Data { bytes, .. } => std.sys.Stdio.write_out(bytes) ?? ()
+                .Stderr { bytes, .. } => std.sys.Stdio.write_err_bytes(bytes) ?? ()
+                .Exit { code: c, .. } => code = (c & 255).to_u8()
+                .Killed { signal, .. } => std.sys.Stdio.eprintln("killed by $signal")
+                .Rekeyed => r.rekeys += 1
+                .Closed { .. } => return code
+                .Ended { why, .. } => fail Trouble { why }
+                _ => ()
+            }
+        }
+        if running && at <= input.len {
+            at += r.link.conn.send(id, input[at..input.len])
+            if at == input.len {
+                r.link.conn.eof(id)
+                at += 1
+            }
+        }
+    }
+}
+
+/// An SFTP session on its own channel.
+struct Files { remote: Remote, id: u32, sftp: ssh.SftpClient }
+
+fn Remote.files(move r: Remote) -> Files needs { std.sys.Host } fails { Trouble } {
+    let id = r.link.conn.open()
+    let f = Files { remote: r, id, sftp: ssh.SftpClient.new() }
+    let problem: Option<str> = .None
+    let ready = false
+    while !ready && problem is .None {
+        f.remote.turn()
+        while f.remote.link.conn.poll() is .Some(e) {
+            match e {
+                .Opened { .. } => { let _ = f.remote.link.conn.request(id, ssh.Ask.Subsystem { name: "sftp" }) }
+                .Answered { ok, .. } => if ok { ready = true } else { problem = .Some("the server has no sftp") }
+                .Refused { .. } => problem = .Some("the server refused a session")
+                .Ended { why, .. } => problem = .Some(why)
+                _ => ()
+            }
+        }
+    }
+    if problem is .Some(why) {
+        (move f).leave()
+        fail Trouble { why }
+    }
+    f
+}
+
+fn Files.leave(move f: Files) needs { std.sys.Host } {
+    let Files { remote, .. } = move f
+    (move remote).leave()
+}
+
+/// The next answer, waiting for it.
+fn Files.next(mut f: Files) -> (u32, ssh.SftpReply) needs { std.sys.Host } fails { Trouble } {
+    loop {
+        let got = f.sftp.poll() catch { ssh.BadMessage { .. } => fail Trouble { why: "a damaged SFTP answer" } }
+        if got is .Some(x) { return x }
+        let n = f.remote.link.conn.send(f.id, f.sftp.output())
+        f.sftp.sent(n)
+        f.remote.turn()
+        while f.remote.link.conn.poll() is .Some(e) {
+            match e {
+                .Data { bytes, .. } => f.sftp.receive(bytes)
+                .Rekeyed => f.remote.rekeys += 1
+                .Closed { .. } => fail Trouble { why: "the SFTP channel closed" }
+                .Ended { why, .. } => fail Trouble { why }
+                _ => ()
+            }
+        }
+    }
+}
+
+/// The answer to one request, when no others are under way.
+fn Files.wait(mut f: Files, id: u32) -> ssh.SftpReply needs { std.sys.Host } fails { Trouble } {
+    loop {
+        let (n, reply) = f.next()?
+        if n == id { return reply }
+    }
+}
+
+fn Files.done(mut f: Files, id: u32) needs { std.sys.Host } fails { Trouble } {
+    match f.wait(id)? {
+        .Status { status: .Ok, .. } => ()
+        .Status { message, .. } => fail Trouble { why: message }
+        _ => fail Trouble { why: "an unexpected SFTP answer" }
+    }
+}
+
+fn Files.handle(mut f: Files, id: u32) -> Vec<u8> needs { std.sys.Host } fails { Trouble } {
+    match f.wait(id)? {
+        .Handle { handle } => handle
+        .Status { message, .. } => fail Trouble { why: message }
+        _ => fail Trouble { why: "an unexpected SFTP answer" }
+    }
+}
+
+fn Files.attrs(mut f: Files, id: u32) -> ssh.Attrs needs { std.sys.Host } fails { Trouble } {
+    match f.wait(id)? {
+        .Attrs { attrs } => attrs
+        .Status { message, .. } => fail Trouble { why: message }
+        _ => fail Trouble { why: "an unexpected SFTP answer" }
+    }
+}
+
+fn Files.name(mut f: Files, id: u32) -> str needs { std.sys.Host } fails { Trouble } {
+    match f.wait(id)? {
+        .Names { names } if names.len() == 1 => names[0].name.clone()
+        .Status { message, .. } => fail Trouble { why: message.clone() }
+        _ => fail Trouble { why: "an unexpected SFTP answer" }
+    }
+}
+
+/// How many reads or writes are under way at once: a round trip must not stop the copying.
+const AHEAD: u64 = 64
+
+@derive(Copy)
+struct Piece { id: u32, at: u64, len: u64 }
+
+fn Files.get(mut f: Files, from: str, to: str) needs { std.sys.Host } fails { Trouble } {
+    let open = f.sftp.open(from, ssh.SftpOpen { read: true })
+    let handle = f.handle(open)?
+    let out = std.sys.Fs.open(to, .Truncate) catch { e => fail trouble(e) }
+    let problem: Option<Trouble> = try {
+        f.get_into(handle, out)?
+        .None
+    } catch { e => .Some(e) }
+    std.sys.Fs.close_quiet(move out)
+    if problem is .Some(e) { fail e }
+    let close = f.sftp.close(handle)
+    f.done(close)?
+}
+
+priv fn Files.get_into(mut f: Files, handle: [u8], out: std.os.Fd) needs { std.sys.Host } fails { Trouble } {
+    let pieces: Vec<Piece> = []
+    let next: u64 = 0
+    let end = false
+    while !end || pieces.len() > 0 {
+        while !end && pieces.len() < AHEAD {
+            pieces.push(Piece { id: f.sftp.read(handle, next, ssh.SFTP_CHUNK.to_u32()), at: next, len: ssh.SFTP_CHUNK })
+            next += ssh.SFTP_CHUNK
+        }
+        let (id, reply) = f.next()?
+        let i: u64 = 0
+        while i < pieces.len() && pieces[i].id != id { i += 1 }
+        if i == pieces.len() { continue }
+        let Piece { at, len, .. } = pieces.swap_remove(i) catch { std.NotFound { .. } => continue }
+        match reply {
+            .Data { bytes } => {
+                write_at(out, at, bytes) catch { e => fail trouble(e) }
+                let n = bytes.len()
+                // A server may answer with less than was asked for.
+                if n > 0 && n < len { pieces.push(Piece { id: f.sftp.read(handle, at + n, (len - n).to_u32()), at: at + n, len: len - n }) }
+            }
+            .Status { status: .Eof, .. } => end = true
+            .Status { message, .. } => fail Trouble { why: message }
+            _ => fail Trouble { why: "an unexpected SFTP answer" }
+        }
+    }
+}
+
+fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < bytes.len { done += std.sys.Fs.write_at(fd, at + done, bytes[done..bytes.len])? }
+}
+
+fn Files.put(mut f: Files, from: str, to: str) needs { std.sys.Host } fails { Trouble } {
+    let input = std.sys.Fs.open(from, .Read) catch { e => fail trouble(e) }
+    let problem: Option<Trouble> = try {
+        let open = f.sftp.open(to, ssh.SftpOpen { write: true, create: true, truncate: true })
+        let handle = f.handle(open)?
+        f.put_from(input, handle)?
+        let close = f.sftp.close(handle)
+        f.done(close)?
+        .None
+    } catch { e => .Some(e) }
+    std.sys.Fs.close_quiet(move input)
+    if problem is .Some(e) { fail e }
+}
+
+priv fn Files.put_from(mut f: Files, input: std.os.Fd, handle: [u8]) needs { std.sys.Host } fails { Trouble } {
+    let under_way: u64 = 0
+    let at: u64 = 0
+    let end = false
+    let chunk = std.bytes.Bytes.new()
+    while !end || under_way > 0 {
+        while !end && under_way < AHEAD {
+            chunk.clear()
+            let n = std.sys.Fs.read_at(input, at, ssh.SFTP_CHUNK, mut chunk) catch { e => fail trouble(e) }
+            if n == 0 { end = true; break }
+            let _ = f.sftp.write(handle, at, chunk.view_of())
+            at += n
+            under_way += 1
+        }
+        if under_way == 0 { break }
+        match f.next()?.1 {
+            .Status { status: .Ok, .. } => under_way -= 1
+            .Status { message, .. } => fail Trouble { why: message }
+            _ => ()
+        }
+    }
+}
+
+fn Files.list(mut f: Files, path: str) -> Vec<ssh.SftpName> needs { std.sys.Host } fails { Trouble } {
+    let open = f.sftp.open_dir(path)
+    let handle = f.handle(open)?
+    let out: Vec<ssh.SftpName> = []
+    loop {
+        let id = f.sftp.read_dir(handle)
+        match f.wait(id)? {
+            .Names { names } => for n in names { out.push(n.clone()) }
+            .Status { status: .Eof, .. } => break
+            .Status { message, .. } => fail Trouble { why: message }
+            _ => fail Trouble { why: "an unexpected SFTP answer" }
+        }
+    }
+    let close = f.sftp.close(handle)
+    f.done(close)?
+    out
+}
+
+/// Uses every SFTP request once inside an empty remote directory and checks the answers.
+fn Files.tour(mut f: Files, dir: str) needs { std.sys.Host } fails { Trouble } {
+    let id = f.sftp.make_dir("$dir/sub")
+    f.done(id)?
+    let id = f.sftp.open("$dir/a", ssh.SftpOpen { read: true, write: true, create: true, exclusive: true }, ssh.Attrs { mode: .Some(0o600) })
+    let h = f.handle(id)?
+    let id = f.sftp.write(h, 0, "hello world")
+    f.done(id)?
+    let id = f.sftp.stat_handle(h)
+    expect(f.attrs(id)?.size == .Some(11), "fstat")?
+    let id = f.sftp.set_stat_handle(h, ssh.Attrs { size: .Some(5) })
+    f.done(id)?
+    let id = f.sftp.read(h, 0, 100)
+    expect((f.wait(id)?) is .Data { bytes } && std.bytes.eq(bytes, "hello"), "read after truncate")?
+    let id = f.sftp.close(h)
+    f.done(id)?
+    let id = f.sftp.open("$dir/a", ssh.SftpOpen { write: true, create: true, exclusive: true })
+    expect((f.wait(id)?) is .Status { status, .. } && status is .Failure, "exclusive open of an existing file")?
+    let id = f.sftp.set_stat("$dir/a", ssh.Attrs { mode: .Some(0o640), times: .Some((1_000_000_000, 1_100_000_000)) })
+    f.done(id)?
+    let id = f.sftp.stat("$dir/a")
+    let a = f.attrs(id)?
+    expect((a.mode ?? 0) == 0o100640 && (a.times ?? (0, 0)).1 == 1_100_000_000, "setstat")?
+    let id = f.sftp.sym_link("a", "$dir/link")
+    f.done(id)?
+    let id = f.sftp.read_link("$dir/link")
+    expect(f.name(id)? == "a", "readlink")?
+    let id = f.sftp.stat("$dir/link", false)
+    expect((f.attrs(id)?.mode ?? 0) & 0o170000 == 0o120000, "lstat")?
+    let id = f.sftp.rename("$dir/a", "$dir/b")
+    f.done(id)?
+    let id = f.sftp.open("$dir/c", ssh.SftpOpen { write: true, create: true })
+    let h = f.handle(id)?
+    let id = f.sftp.close(h)
+    f.done(id)?
+    let id = f.sftp.rename("$dir/b", "$dir/c")
+    expect((f.wait(id)?) is .Status { status, .. } && status is .Failure, "rename onto a file")?
+    let id = f.sftp.rename("$dir/b", "$dir/c", true)
+    f.done(id)?
+    let id = f.sftp.real_path("$dir/sub/../c")
+    expect(f.name(id)?.ends_with("/c"), "realpath")?
+    let names = [n.name.clone() for n in f.list(dir)? if n.name != "." && n.name != ".."]
+    names.sort()
+    expect(names == ["c", "link", "sub"], "readdir: $names")?
+    for path in ["$dir/c", "$dir/link"] {
+        let id = f.sftp.remove(path)
+        f.done(id)?
+    }
+    let id = f.sftp.remove_dir("$dir/sub")
+    f.done(id)?
+    let id = f.sftp.stat("$dir/c")
+    expect((f.wait(id)?) is .Status { status, .. } && status is .NoSuchFile, "stat of a removed file")?
+}
+
+priv fn expect(fine: bool, what: str) fails { Trouble } { if !fine { fail Trouble { why: "wrong answer: $what" } } }

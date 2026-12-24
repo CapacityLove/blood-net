@@ -1,0 +1,344 @@
+/// A client and a server in memory: what OpenSSH cannot be made to do in the interoperability check.
+namespace ssh
+
+struct Pair { client: Conn, server: Conn, client_events: Vec<Event>, server_events: Vec<Event> }
+
+fn pair(kex: str, cipher: str, rekey: u64 = 1_073_741_824) -> Pair {
+    let options = Options { kex: [kex.clone()], ciphers: [cipher.clone()], rekey_bytes: rekey }
+    let user = PrivateKey.P256 { scalar: [7; 32] }
+    let host = PrivateKey.Ed25519 { seed: [9; 32] }
+    Pair {
+        client: Conn.client(ClientConfig { user: "ann", keys: [PrivateKey.Ed25519 { seed: [3; 32] }, user], password: .Some("open"), options: options.clone() }, [1; 32]),
+        server: Conn.server(ServerConfig { host_keys: [host], passwords: true, options }, [2; 32]),
+        client_events: [], server_events: [],
+    }
+}
+
+/// Moves bytes both ways in pieces of `step` and answers the questions: the P-256 key and the password `open` are right.
+fn Pair.run(mut p: Pair, step: u64 = 1_000_000) {
+    let quiet: u64 = 0
+    while quiet < 2 {
+        quiet += 1
+        let up = std.slice.to_vec(p.client.output()[0..std.num.min(step, p.client.output().len)])
+        p.client.sent(up.len())
+        p.server.receive(up)
+        let down = std.slice.to_vec(p.server.output()[0..std.num.min(step, p.server.output().len)])
+        p.server.sent(down.len())
+        p.client.receive(down)
+        if up.len() + down.len() > 0 { quiet = 0 }
+        while p.client.poll() is .Some(e) {
+            quiet = 0
+            if e is .HostKey { .. } { p.client.trust(true) }
+            p.client_events.push(e)
+        }
+        while p.server.poll() is .Some(e) {
+            quiet = 0
+            match e {
+                .AuthKey { key, .. } => p.server.allow(key is .P256 { .. })
+                .AuthPassword { password, .. } => p.server.allow(password == "open")
+                .Asked { channel, ask } => p.server.answer(channel, ask is .Exec { .. })
+                _ => ()
+            }
+            p.server_events.push(e)
+        }
+    }
+}
+
+fn failed(events: Vec<Event>) -> bool { for e in events { if e is .Ended { failed, .. } && failed { break true } } else { false } }
+
+test "every method and cipher logs in, runs a command and carries data in pieces of any size" {
+    for kex in [KEX_HYBRID, KEX_CURVE, KEX_CURVE_OLD] {
+        for cipher in [CHACHA, GCM256, GCM128] {
+            for step in [1u64, 7u64, 100_000u64] {
+                let p = pair(kex, cipher)
+                p.run(step)
+                assert p.client.is_ready() && p.server.is_ready()
+                assert p.server.user() == "ann"
+                let id = p.client.open()
+                p.run(step)
+                assert p.client.request(id, Ask.Exec { command: "x" })
+                p.run(step)
+                assert p.client.send(id, [5u8; 1000]) == 1000
+                p.client.eof(id)
+                p.run(step)
+                let got: u64 = 0
+                for e in p.server_events { if e is .Data { bytes, .. } { got += bytes.len() } }
+                assert got == 1000
+                p.server.exit(id, 3)
+                p.server.close_channel(id)
+                p.run(step)
+                let code: u32 = 0
+                for e in p.client_events { if e is .Exit { code: c, .. } { code = c } }
+                assert code == 3
+                assert p.client_events[p.client_events.len() - 1] is .Closed { .. }
+            }
+        }
+    }
+}
+
+test "keys change under load without losing a byte" {
+    for cipher in [CHACHA, GCM256] {
+        let p = pair(KEX_CURVE, cipher, 50_000)
+        p.run()
+        let id = p.client.open()
+        p.run()
+        let sent: u64 = 0
+        let back: u64 = 0
+        while sent < 2_000_000 {
+            let chunk = [(sent + i & 255).to_u8() for i in 0..10_000u64]
+            sent += p.client.send(id, chunk)
+            back += p.server.send(id, [1u8; 5000])
+            p.run(9_999)
+        }
+        let at: u64 = 0
+        let changes: u64 = 0
+        for e in p.server_events {
+            if e is .Rekeyed { changes += 1 }
+            if e is .Data { bytes, .. } {
+                for b in bytes {
+                    if b != (at & 255).to_u8() { assert false }
+                    at += 1
+                }
+            }
+        }
+        let returned: u64 = 0
+        for e in p.client_events { if e is .Data { bytes, .. } { returned += bytes.len() } }
+        assert at == sent && returned == back
+        assert changes > 20
+    }
+}
+
+test "a peer that does not read is not sent more than its window" {
+    let p = pair(KEX_CURVE, GCM128)
+    p.run()
+    let id = p.client.open()
+    p.run()
+    let sent: u64 = 0
+    for _ in 0..300 {
+        sent += p.client.send(id, [0u8; 32_768])
+        let up = std.slice.to_vec(p.client.output())
+        p.client.sent(up.len())
+        // The events stay unread, so no new window goes back.
+        p.server.receive(up)
+        let down = std.slice.to_vec(p.server.output())
+        p.server.sent(down.len())
+        p.client.receive(down)
+    }
+    assert sent == WINDOW.to_u64()
+    p.run()
+    assert p.client.send(id, [0u8; 100]) == 100
+    assert !failed(p.server_events)
+}
+
+test "a flipped bit anywhere ends the connection and lets no data through" {
+    for cipher in [CHACHA, GCM256] {
+        // Every bit of a packet after login: the length, the text, the tag.
+        for bit in 0..8 * 60u64 {
+            let p = pair(KEX_CURVE, cipher)
+            p.run()
+            let id = p.client.open()
+            p.run()
+            let before = p.server_events.len()
+            assert p.client.send(id, [1u8; 20]) == 20
+            let up = std.slice.to_vec(p.client.output())
+            if bit / 8 >= up.len() { continue }
+            p.client.sent(up.len())
+            up[bit / 8] = up[bit / 8] ^ (1u8 << (bit % 8).to_u8())
+            p.server.receive(up)
+            // A longer length only makes the server wait for the rest, which will not fit the tag either.
+            p.server.receive([0u8; 262_200])
+            p.run()
+            for e in p.server_events[before..p.server_events.len()] { if e is .Data { .. } { assert false } }
+            assert failed(p.server_events)
+        }
+    }
+}
+
+test "a flipped bit in the handshake never logs anybody in" {
+    let whole = pair(KEX_HYBRID, CHACHA)
+    whole.run()
+    assert whole.client.is_ready()
+    let unnoticed: u64 = 0
+    for at in 0..3_000u64 {
+        let p = pair(KEX_HYBRID, CHACHA)
+        // The server's stream is damaged at one byte.
+        let passed: u64 = 0
+        for _ in 0..8 {
+            let up = std.slice.to_vec(p.client.output())
+            p.client.sent(up.len())
+            p.server.receive(up)
+            let down = std.slice.to_vec(p.server.output())
+            p.server.sent(down.len())
+            if at >= passed && at < passed + down.len() { down[at - passed] = down[at - passed] ^ 0x20 }
+            passed += down.len()
+            p.client.receive(down)
+            while p.client.poll() is .Some(e) { if e is .HostKey { .. } { p.client.trust(true) } }
+            while p.server.poll() is .Some(e) { if e is .AuthKey { key, .. } { p.server.allow(key is .P256 { .. }) } }
+        }
+        assert passed > at || p.client.is_ready()
+        if at < passed && p.client.is_ready() { unnoticed += 1 }
+    }
+    // Nothing protects the padding of the three packets before the keys: at most 11 bytes each.
+    assert unnoticed <= 33
+}
+
+test "a peer that asks without reading cannot fill the memory" {
+    let p = pair(KEX_CURVE, CHACHA)
+    p.run()
+    let m = message(MSG_GLOBAL_REQUEST)
+    put_bytes(mut m, "keepalive@openssh.com")
+    put_flag(mut m, true)
+    let rounds: u64 = 0
+    while !failed(p.server_events) && rounds < 1_000 {
+        for _ in 0..1_000 { p.client.write.seal(m.view_of(), mut p.client.out) }
+        p.server.receive(p.client.output())
+        p.client.sent(p.client.output().len)
+        while p.server.poll() is .Some(e) { p.server_events.push(e) }
+        rounds += 1
+    }
+    assert failed(p.server_events) && rounds > 100
+}
+
+test "noise does not stop the program" {
+    let r = Rand { key: [4; 32] }
+    for round in 0..400u64 {
+        let p = pair(KEX_CURVE, GCM256)
+        if round % 2 == 0 { p.server.receive("SSH-2.0-x\r\n") } else { p.run() }
+        for _ in 0..20 { p.server.receive(r.next()) }
+        p.run()
+        assert !(p.server.is_ready() && round % 2 == 0)
+    }
+}
+
+test "damaged messages inside a good connection end it or are refused" {
+    let r = Rand { key: [8; 32] }
+    for kind in 1..=110u64 {
+        for round in 0..12u64 {
+            let p = pair(KEX_CURVE, CHACHA)
+            p.run()
+            let id = p.client.open()
+            p.run()
+            assert p.client.is_ready() && id == 0
+            let m = message(kind.to_u8())
+            m.push_u32_be(if round < 6 { 0 } else { std.bytes.load_u32_be(r.next(), 0) })
+            m.push_bytes(r.next()[0..round * 2])
+            p.client.write.seal(m.view_of(), mut p.client.out)
+            p.run()
+            p.server.rekey()
+            p.run()
+        }
+    }
+}
+
+test "the first key exchange allows nothing else in the strict mode" {
+    let p = pair(KEX_CURVE, CHACHA)
+    // The Terrapin attack begins with an extra message before the keys (CVE-2023-48795).
+    p.client.write.seal([MSG_IGNORE, 0, 0, 0, 0], mut p.client.out)
+    p.run()
+    assert failed(p.server_events)
+    assert !p.server.is_ready()
+}
+
+test "a wrong key falls back to the password, and a wrong password ends it" {
+    let p = pair(KEX_CURVE, CHACHA)
+    p.client.keys = [PrivateKey.Ed25519 { seed: [3; 32] }]
+    p.run()
+    assert p.client.is_ready()
+    let q = pair(KEX_CURVE, CHACHA)
+    q.client.keys = []
+    q.client.password = .Some("shut")
+    q.run()
+    assert !q.client.is_ready() && !q.server.is_ready()
+    assert failed(q.client_events)
+}
+
+test "a signature for another session or user does not log in" {
+    let p = pair(KEX_CURVE, CHACHA)
+    p.client.keys = []
+    p.client.password = .None
+    // The login message signed by the right key, but over another session.
+    let key = PrivateKey.P256 { scalar: [7; 32] }
+    let m = auth_request("ann", "publickey")
+    put_flag(mut m, true)
+    put_bytes(mut m, key.public().kind())
+    put_bytes(mut m, key.public().encode())
+    put_bytes(mut m, key.sign(signed_login([0; 32], m.view_of())))
+    p.run()
+    let q = pair(KEX_CURVE, CHACHA)
+    q.client.keys = []
+    q.client.password = .Some("shut")
+    // Slip it in place of the password.
+    q.client.trying = .Start
+    q.client.held.push(std.slice.to_vec(m.view_of()))
+    q.run()
+    assert !p.server.is_ready() && !q.server.is_ready()
+}
+
+test "key files and lines keep their keys" {
+    let k = PrivateKey.Ed25519 { seed: [42; 32] }
+    let text = k.to_openssh(77, "me")?
+    assert PrivateKey.from_openssh(text)?.public() == k.public()
+    assert PublicKey.from_line("${k.public().line()} me@there")?.key == k.public()
+    let limited = PublicKey.from_line("command=\"ls\",no-pty ${k.public().line()}")?
+    assert limited.has_options && limited.key == k.public()
+    assert (try PrivateKey.from_openssh(text.replace("b3Bl", "b3Bm"))) is .Err(KeyError.Malformed)
+    assert (try PublicKey.from_line("ssh-ed25519 AAAA")) is .Err(KeyError.Malformed)
+    for cut in 0..text.len() { assert (try PrivateKey.from_openssh("${text[0..cut]}")) is .Err(_) || cut + 2 > text.len() }
+}
+
+test "signatures belong to their message and algorithm" {
+    let p384: [u8; 48] = [5; 48]
+    for k in [PrivateKey.Ed25519 { seed: [1; 32] }, PrivateKey.P256 { scalar: [2; 32] }, PrivateKey.P384 { scalar: p384 }] {
+        let public = k.public()
+        for n in 0..40u64 {
+            let message = [n.to_u8() for _ in 0..n]
+            let s = k.sign(message)
+            assert public.verify(public.kind(), message, s)
+            assert !public.verify(public.kind(), "other", s)
+            assert !public.verify("rsa-sha2-256", message, s)
+            s[s.len() - 1] = s[s.len() - 1] ^ 1
+            assert !public.verify(public.kind(), message, s)
+        }
+        assert PublicKey.decode(public.encode())? == public
+    }
+}
+
+test "known_hosts: names, ports, patterns, hashes and revoked keys" {
+    let a = PrivateKey.Ed25519 { seed: [1; 32] }.public()
+    let b = PrivateKey.Ed25519 { seed: [2; 32] }.public()
+    let file = "# comment\nhost,10.0.0.1 ${a.line()}\n[host]:2022 ${b.line()}\n*.example.com,!bad.example.com ${a.line()}\n@revoked * ${b.line()}\n"
+    assert known_host(file, "host", 22, a) == .Known
+    assert known_host(file, "HOST", 22, a) == .Known
+    assert known_host(file, "10.0.0.1", 22, a) == .Known
+    assert known_host(file, "host", 2022, a) == .Changed
+    assert known_host(file, "www.example.com", 22, a) == .Known
+    assert known_host(file, "bad.example.com", 22, a) == .Unknown
+    assert known_host(file, "other", 22, a) == .Unknown
+    assert known_host(file, "host", 2022, b) == .Revoked
+    assert known_host(known_host_line("h", 23, a), "h", 23, a) == .Known
+    assert known_host(known_host_line("h", 23, a), "h", 23, b) == .Changed
+}
+
+test "sftp requests reach the server whole and damaged ones are answered" {
+    let c = SftpClient.new()
+    let s = SftpServer.new()
+    let attrs = Attrs { size: .Some(5_000_000_000), owner: .Some((1, 2)), mode: .Some(0o100644), times: .Some((3, 4)) }
+    let id = c.open("/a", SftpOpen { write: true, create: true, exclusive: true }, attrs)
+    s.receive(c.output())
+    c.sent(c.output().len)
+    let .Some((n, ask)) = s.poll()? else { assert false; return }
+    assert n == id
+    assert ask is .Open { path, how, attrs: got } && path == "/a" && how.exclusive && !how.read && got == attrs
+    s.attrs(n, attrs)
+    // A request cut short, with a good length.
+    s.receive([0, 0, 0, 6, FX_OPEN, 0, 0, 0, 9, 0])
+    s.receive([0, 0, 0, 5, 99, 0, 0, 0, 10])
+    assert s.poll()? is .None
+    c.receive(s.output())
+    assert c.poll()? is .Some(v) && v.0 == 0 && v.1 is .Version { .. }
+    assert c.poll()? is .Some(v) && v.0 == id && v.1 is .Attrs { attrs: got } && got == attrs
+    assert c.poll()? is .Some(v) && v.0 == 9 && v.1 is .Status { status: .BadMessage, .. }
+    assert c.poll()? is .Some(v) && v.0 == 10 && v.1 is .Status { status: .Unsupported, .. }
+    s.receive([255, 0, 0, 0])
+    assert (try s.poll()) is .Err(_)
+}

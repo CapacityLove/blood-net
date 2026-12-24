@@ -1,0 +1,141 @@
+/// A command-line SSH client and a small server around the `ssh` package.
+namespace sshdemo
+
+const USAGE: str = "sshdemo COMMAND [OPTIONS] ...
+  exec  HOST:PORT USER [COMMAND]        run a command; without one, a shell
+  get   HOST:PORT USER REMOTE LOCAL     copy a file from the server
+  put   HOST:PORT USER LOCAL REMOTE     copy a file to the server
+  ls    HOST:PORT USER DIR
+  tour  HOST:PORT USER EMPTY_DIR        use every SFTP request once
+  serve PORT USER                       a server on 127.0.0.1; 0 picks a port
+  keygen FILE                           a new Ed25519 key, FILE and FILE.pub
+Options:
+  --key FILE           client: log in with this key; may be repeated
+  --known-hosts FILE   client: the hosts seen before
+  --accept-new         client: trust a host that is not in the file, and add it
+  --stdin FILE         client: what the command reads
+  --env NAME=VALUE     client: may be repeated
+  --host-key FILE      server: may be repeated
+  --authorized FILE    server: public keys that may log in
+  --kex NAME, --cipher NAME, --rekey BYTES, -v
+SSHDEMO_PASSWORD holds the password on both sides."
+
+struct Args { words: Vec<str>, options: Vec<(str, str)> }
+
+priv fn read_args(all: Vec<str>) -> Option<Args> {
+    let a = Args { words: [], options: [] }
+    let i: u64 = 0
+    while i < all.len() {
+        let w = all[i]
+        i += 1
+        if w == "-v" || w == "--accept-new" { a.options.push((w.clone(), "")); continue }
+        if !w.starts_with("--") { a.words.push(w.clone()); continue }
+        if i == all.len() { return .None }
+        a.options.push((w.clone(), all[i].clone()))
+        i += 1
+    }
+    .Some(a)
+}
+
+priv fn Args.every(a: Args, name: str) -> Vec<str> { [o.1.clone() for o in a.options if o.0 == name] }
+
+priv fn Args.last(a: Args, name: str) -> str {
+    let all = a.every(name)
+    if all.is_empty() { "" } else { all[all.len() - 1].clone() }
+}
+
+priv fn Args.has(a: Args, name: str) -> bool { !a.every(name).is_empty() }
+
+priv fn Args.ssh_options(a: Args) -> ssh.Options {
+    let o = ssh.Options { kex: a.every("--kex"), ciphers: a.every("--cipher") }
+    if a.has("--rekey") { o.rekey_bytes = std.num.parse_u64(a.last("--rekey")) ?? o.rekey_bytes }
+    o
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = read_args(std.os.args())
+    if args is .Some(a) && a.words.len() >= 2 {
+        return try { run(a) catch { std.sys.IoError { path, kind, .. } => fail Trouble { why: "$path: $kind" }, std.os.Errno { code } => fail Trouble { why: "error $code" }, Trouble { why } => fail Trouble { why } } } catch {
+            Trouble { why } => {
+                std.sys.Stdio.eprintln("sshdemo: $why")
+                255
+            }
+        }
+    }
+    std.sys.Stdio.eprintln(USAGE)
+    2
+}
+
+priv fn run(a: Args) -> u8 needs { std.sys.Host } fails { Trouble, std.sys.IoError, std.os.Errno } {
+    match a.words[0] {
+        "keygen" => keygen(a.words[1])?
+        "serve" if a.words.len() == 3 => serve(std.num.parse_u16(a.words[1]) ?? 0, rules(a)?)?
+        "exec" if a.words.len() >= 3 => {
+            let input: Vec<u8> = if a.has("--stdin") { std.sys.Fs.read(a.last("--stdin"))? } else { [] }
+            let env: Vec<(str, str)> = []
+            for e in a.every("--env") { if (try e.split_once("=")) is .Ok(p) { env.push((p.before.clone(), p.after.clone())) } }
+            let r = connect(target(a)?)?
+            let outcome = try r.exec(if a.words.len() > 3 { a.words[3] } else { "" }, env, input)
+            (move r).leave()
+            return outcome?
+        }
+        _ => {
+            let f = (connect(target(a)?)?).files()?
+            let outcome = try f.command(a.words)
+            (move f).leave()
+            outcome?
+        }
+    }
+    0
+}
+
+priv fn Files.command(mut f: Files, w: Vec<str>) needs { std.sys.Host } fails { Trouble } {
+    match w[0] {
+        "get" if w.len() == 5 => f.get(w[3], w[4])?
+        "put" if w.len() == 5 => f.put(w[3], w[4])?
+        "tour" if w.len() == 4 => f.tour(w[3])?
+        "ls" if w.len() == 4 => for n in f.list(w[3])? { std.sys.Stdio.write_out("${n.attrs.size ?? 0} ${n.name}\n") ?? () }
+        _ => fail Trouble { why: "unknown command ${w[0]}" }
+    }
+}
+
+priv fn target(a: Args) -> Target fails { Trouble } {
+    let addr = std.sys.SocketAddr.parse(a.words[1]) catch { std.Malformed { .. } => fail Trouble { why: "not an address: ${a.words[1]}" } }
+    Target {
+        addr, host: a.words[1].split(":")[0].clone(), port: addr.port(), user: a.words[2].clone(), keys: a.every("--key"),
+        known_hosts: a.last("--known-hosts"), accept_new: a.has("--accept-new"), options: a.ssh_options(), verbose: a.has("-v"),
+    }
+}
+
+priv fn rules(a: Args) -> Rules needs { std.sys.Host } fails { Trouble, std.sys.IoError } {
+    let host_keys: Vec<ssh.PrivateKey> = []
+    for path in a.every("--host-key") {
+        let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+        host_keys.push(ssh.PrivateKey.from_openssh(text) catch { e => fail Trouble { why: "$path: $e" } })
+    }
+    if host_keys.is_empty() { fail Trouble { why: "a server needs --host-key" } }
+    let authorized: Vec<ssh.PublicKey> = []
+    if a.has("--authorized") {
+        for line in std.text.from_utf8_lossy(std.sys.Fs.read(a.last("--authorized"))?).lines() {
+            // A line with options asks for limits that are not kept here, so it lets nobody in.
+            if (try ssh.PublicKey.from_line(line)) is .Ok(k) && !k.has_options { authorized.push(k.key) }
+        }
+    }
+    let password: Option<str> = try { .Some(std.os.env("SSHDEMO_PASSWORD")?) } catch { std.NotFound { .. } => .None }
+    Rules { user: a.words[2].clone(), authorized, password, host_keys, options: a.ssh_options() }
+}
+
+priv fn keygen(path: str) needs { std.sys.Fs, std.sys.Random } fails { Trouble, std.sys.IoError, std.os.Errno } {
+    let key = ssh.PrivateKey.Ed25519 { seed: seed()? }
+    let check = std.bytes.load_u32_be(std.sys.Random.bytes(4)?, 0)
+    let text = key.to_openssh(check, "") catch { ssh.KeyError.Malformed | ssh.KeyError.Encrypted | ssh.KeyError.Unsupported => fail Trouble { why: "cannot write the key" } }
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.set_file_mode(fd, 0o600)?
+        std.sys.Fs.write_all(fd, text)?
+        .None
+    } catch { e => .Some(e) }
+    std.sys.Fs.close_quiet(move fd)
+    if failed is .Some(e) { fail e }
+    std.sys.Fs.write_atomic("$path.pub", "${key.public().line()}\n")?
+}

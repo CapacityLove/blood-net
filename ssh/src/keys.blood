@@ -1,0 +1,346 @@
+/// Public and private keys: the SSH encodings, signatures, OpenSSH key files, authorized_keys lines.
+namespace ssh
+
+/// A user's or a host's public key.
+@derive(Eq)
+pub enum PublicKey {
+    Ed25519 { point: [u8; 32] }
+    /// An uncompressed point, 65 bytes.
+    P256 { point: Vec<u8> }
+    /// An uncompressed point, 97 bytes.
+    P384 { point: Vec<u8> }
+    /// Big-endian exponent and modulus. Only signatures with SHA-256 and SHA-512 are taken.
+    Rsa { e: Vec<u8>, n: Vec<u8> }
+}
+
+/// A private key. RSA keys cannot sign here, so there is no variant for them.
+pub enum PrivateKey {
+    Ed25519 { seed: [u8; 32] }
+    P256 { scalar: [u8; 32] }
+    P384 { scalar: [u8; 48] }
+}
+
+/// What is wrong with a key.
+@derive(Eq, Show, Copy)
+pub enum KeyError {
+    /// Not a key, or damaged.
+    Malformed
+    /// The file is protected by a passphrase.
+    Encrypted
+    /// A key type this package does not know or cannot sign with.
+    Unsupported
+}
+
+priv const RSA_MIN_BITS: u64 = 2048
+
+/// The key type as it is written in key files and known_hosts.
+pub fn PublicKey.kind(k: PublicKey) -> str {
+    match k {
+        .Ed25519 { .. } => "ssh-ed25519"
+        .P256 { .. } => "ecdsa-sha2-nistp256"
+        .P384 { .. } => "ecdsa-sha2-nistp384"
+        .Rsa { .. } => "ssh-rsa"
+    }
+}
+
+/// The key blob (RFC 4253 §6.6, RFC 5656 §3.1, RFC 8709 §4).
+pub fn PublicKey.encode(k: PublicKey) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_bytes(mut out, k.kind())
+    match k {
+        .Ed25519 { point } => put_bytes(mut out, point)
+        .P256 { point } => {
+            put_bytes(mut out, "nistp256")
+            put_bytes(mut out, point)
+        }
+        .P384 { point } => {
+            put_bytes(mut out, "nistp384")
+            put_bytes(mut out, point)
+        }
+        .Rsa { e, n } => {
+            put_number(mut out, e)
+            put_number(mut out, n)
+        }
+    }
+    out.into_vec()
+}
+
+/// Reads a key blob and checks the key itself: a point must lie on its curve.
+pub fn PublicKey.decode(blob: [u8]) -> PublicKey fails { KeyError } {
+    try {
+        let r = reader(blob)
+        let kind = r.text(blob)?
+        let key: PublicKey = match kind {
+            "ssh-ed25519" => {
+                let (a, b) = r.span(blob)?
+                if b - a != 32 { fail KeyError.Malformed }
+                PublicKey.Ed25519 { point: vtls.array32(blob[a..b]) }
+            }
+            "ecdsa-sha2-nistp256" => PublicKey.P256 { point: curve_point(blob, mut r, "nistp256", .P256)? }
+            "ecdsa-sha2-nistp384" => PublicKey.P384 { point: curve_point(blob, mut r, "nistp384", .P384)? }
+            "ssh-rsa" => {
+                let e = r.number(blob)?
+                let n = r.number(blob)?
+                if n.len() * 8 < RSA_MIN_BITS || !vtls.rsa_key_ok(n, e) { fail KeyError.Unsupported }
+                PublicKey.Rsa { e, n }
+            }
+            _ => fail KeyError.Unsupported
+        }
+        if r.left() != 0 { fail KeyError.Malformed }
+        key
+    } catch {
+        BadMessage { .. } => fail KeyError.Malformed
+        KeyError.Malformed => fail KeyError.Malformed
+        KeyError.Encrypted | KeyError.Unsupported => fail KeyError.Unsupported
+    }
+}
+
+priv fn curve_point(blob: [u8], mut r: Reader, name: str, curve: vtls.Curve) -> Vec<u8> fails { BadMessage, KeyError } {
+    if r.text(blob)? != name { fail KeyError.Malformed }
+    let point = r.bytes(blob)?
+    if !vtls.ec_point_valid(curve, point) { fail KeyError.Malformed }
+    point
+}
+
+/// `SHA256:…`, as `ssh-keygen -l` prints it.
+pub fn PublicKey.fingerprint(k: PublicKey) -> str { "SHA256:${std.enc.base64_str(std.crypto.sha256(k.encode()), .StandardNoPad)}" }
+
+/// `ssh-ed25519 AAAA…`, one line of authorized_keys without options.
+pub fn PublicKey.line(k: PublicKey) -> str { "${k.kind()} ${std.enc.base64_str(k.encode(), .Standard)}" }
+
+/// Reads a line of a `.pub` file or of authorized_keys. Options before the key are skipped, not applied: a caller that needs
+/// them must refuse such lines, and `has_options` tells it.
+pub fn PublicKey.from_line(line: str) -> KeyLine fails { KeyError } {
+    let words = [w.clone() for w in line.trim().split(" ") if w != ""]
+    for i in 0..words.len() {
+        if !is_key_kind(words[i]) || i + 1 == words.len() { continue }
+        let blob = std.enc.base64_decode_vec(words[i + 1], .Standard) catch { std.Malformed { .. } => fail KeyError.Malformed }
+        return KeyLine { key: PublicKey.decode(blob)?, has_options: i > 0 }
+    }
+    fail KeyError.Malformed
+}
+
+/// A public key and whether options such as `command=` stood before it.
+pub struct KeyLine { pub key: PublicKey, pub has_options: bool }
+
+priv fn is_key_kind(word: str) -> bool { word == "ssh-ed25519" || word == "ssh-rsa" || word.starts_with("ecdsa-sha2-nistp") }
+
+/// The signature algorithms a key of this kind may sign with, best first.
+fn PublicKey.algorithms(k: PublicKey) -> Vec<str> { if k is .Rsa { .. } { ["rsa-sha2-512", "rsa-sha2-256"] } else { [k.kind()] } }
+
+/// Checks an SSH signature blob made with `algorithm` over `message`.
+pub fn PublicKey.verify(k: PublicKey, algorithm: str, message: [u8], signature: [u8]) -> bool {
+    try {
+        let r = reader(signature)
+        if r.text(signature)? != algorithm { return false }
+        let raw = r.bytes(signature)?
+        if r.left() != 0 { return false }
+        match k {
+            .Ed25519 { point } => {
+                if algorithm != "ssh-ed25519" || raw.len() != 64 { return false }
+                std.crypto.ed25519_verify_bytes(point, message, raw) is .Valid
+            }
+            .P256 { point } => {
+                if algorithm != "ecdsa-sha2-nistp256" { return false }
+                vtls.ecdsa_verify(.P256, point, std.crypto.sha256(message), der_signature(raw)?)?
+                true
+            }
+            .P384 { point } => {
+                if algorithm != "ecdsa-sha2-nistp384" { return false }
+                vtls.ecdsa_verify(.P384, point, std.crypto.sha384(message), der_signature(raw)?)?
+                true
+            }
+            .Rsa { e, n } => {
+                // RFC 8332 §3: a signature shorter than the modulus lost its leading zeros on the way.
+                let padded: Vec<u8> = [0 for _ in raw.len()..std.num.max(n.len(), raw.len())]
+                padded.push_bytes(raw)
+                match algorithm {
+                    "rsa-sha2-256" => vtls.rsa_pkcs1_verify(n, e, .Sha256, std.crypto.sha256(message), padded)?
+                    "rsa-sha2-512" => vtls.rsa_pkcs1_verify(n, e, .Sha512, std.crypto.sha512(message), padded)?
+                    _ => return false
+                }
+                true
+            }
+        }
+    } catch { BadMessage { .. } | vtls.BadSignature { .. } => false }
+}
+
+/// SSH writes r and s as two mpints, `vtls` reads DER.
+priv fn der_signature(raw: [u8]) -> Vec<u8> fails { BadMessage } {
+    let r = reader(raw)
+    let body = std.bytes.Bytes.new()
+    for _ in 0..2 {
+        let v = r.number(raw)?
+        if v.len() == 0 || v.len() > 48 { fail BadMessage {} }
+        let sign = v[0] & 0x80 != 0
+        body.push_byte(0x02)
+        body.push_byte((v.len() + if sign { 1 } else { 0 }).to_u8())
+        if sign { body.push_byte(0) }
+        body.push_bytes(v)
+    }
+    if r.left() != 0 { fail BadMessage {} }
+    let out: Vec<u8> = [0x30, body.len().to_u8()]
+    out.push_bytes(body.view_of())
+    out
+}
+
+pub fn PrivateKey.public(k: PrivateKey) -> PublicKey {
+    match k {
+        .Ed25519 { seed } => PublicKey.Ed25519 { point: std.crypto.ed25519_public(seed) }
+        .P256 { scalar } => {
+            let point: [u8; 65] = [0; 65]
+            vtls.p256_public_into(scalar, mut point)
+            PublicKey.P256 { point: std.slice.to_vec(point) }
+        }
+        .P384 { scalar } => {
+            let point: [u8; 97] = [0; 97]
+            vtls.p384_public_into(scalar, mut point)
+            PublicKey.P384 { point: std.slice.to_vec(point) }
+        }
+    }
+}
+
+/// An SSH signature blob over `message`.
+pub fn PrivateKey.sign(k: PrivateKey, message: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match k {
+        .Ed25519 { seed } => {
+            put_bytes(mut out, "ssh-ed25519")
+            put_bytes(mut out, std.crypto.ed25519_sign_bytes(seed, message))
+        }
+        .P256 { scalar } => {
+            put_bytes(mut out, "ecdsa-sha2-nistp256")
+            put_bytes(mut out, ssh_signature(vtls.ecdsa_p256_sign(scalar, std.crypto.sha256(message))))
+        }
+        .P384 { scalar } => {
+            put_bytes(mut out, "ecdsa-sha2-nistp384")
+            put_bytes(mut out, ssh_signature(vtls.ecdsa_p384_sign(scalar, std.crypto.sha384(message))))
+        }
+    }
+    out.into_vec()
+}
+
+/// The DER that `vtls` writes has one-byte lengths: 30 len 02 len r 02 len s.
+priv fn ssh_signature(der: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 2
+    for _ in 0..2 {
+        let n = der[at + 1].to_u64()
+        put_number(mut out, der[at + 2..at + 2 + n])
+        at += 2 + n
+    }
+    out.into_vec()
+}
+
+priv const KEY_MAGIC: str = "openssh-key-v1"
+priv const PEM_BEGIN: str = "-----BEGIN OPENSSH PRIVATE KEY-----"
+priv const PEM_END: str = "-----END OPENSSH PRIVATE KEY-----"
+
+/// Reads a private key as `ssh-keygen` writes it, without a passphrase.
+pub fn PrivateKey.from_openssh(pem: str) -> PrivateKey fails { KeyError } {
+    try {
+        let from = pem.find(PEM_BEGIN)? + PEM_BEGIN.len()
+        let to = pem.find_from(PEM_END, from)?
+        let body = pem[from..to].clone().replace("\n", "").replace("\r", "").replace(" ", "")
+        let raw = std.enc.base64_decode_vec(body, .Standard)?
+        let key = private_blob(raw)?
+        std.mem.volatile_zero_slice(mut raw)
+        key
+    } catch {
+        std.NotFound { .. } | std.Malformed { .. } | BadMessage { .. } => fail KeyError.Malformed
+        KeyError.Malformed => fail KeyError.Malformed
+        KeyError.Encrypted => fail KeyError.Encrypted
+        KeyError.Unsupported => fail KeyError.Unsupported
+    }
+}
+
+priv fn private_blob(raw: [u8]) -> PrivateKey fails { BadMessage, KeyError } {
+    let n = KEY_MAGIC.len()
+    if raw.len < n + 1 || !std.bytes.eq(raw[0..n], KEY_MAGIC) || raw[n] != 0 { fail KeyError.Malformed }
+    let r = reader(raw, n + 1)
+    let cipher = r.text(raw)?
+    let kdf = r.text(raw)?
+    let _ = r.span(raw)?
+    if cipher != "none" || kdf != "none" { fail KeyError.Encrypted }
+    if r.u32(raw)? != 1 { fail KeyError.Unsupported }
+    let public = PublicKey.decode(r.bytes(raw)?)?
+    let (a, b) = r.span(raw)?
+    let secret: [u8] = raw[a..b]
+    let s = reader(secret)
+    if s.u32(secret)? != s.u32(secret)? { fail KeyError.Malformed }
+    let kind = s.text(secret)?
+    let key: PrivateKey = match kind {
+        "ssh-ed25519" => {
+            let _ = s.span(secret)?
+            let (p, q) = s.span(secret)?
+            if q - p != 64 { fail KeyError.Malformed }
+            PrivateKey.Ed25519 { seed: vtls.array32(secret[p..p + 32]) }
+        }
+        "ecdsa-sha2-nistp256" => {
+            let _ = s.span(secret)?
+            let _ = s.span(secret)?
+            let d: [u8; 32] = [0; 32]
+            scalar_into(s.number(secret)?, mut d)?
+            if !vtls.p256_scalar_valid(d) { fail KeyError.Malformed }
+            PrivateKey.P256 { scalar: d }
+        }
+        "ecdsa-sha2-nistp384" => {
+            let _ = s.span(secret)?
+            let _ = s.span(secret)?
+            let d: [u8; 48] = [0; 48]
+            scalar_into(s.number(secret)?, mut d)?
+            if !vtls.p384_scalar_valid(d) { fail KeyError.Malformed }
+            PrivateKey.P384 { scalar: d }
+        }
+        _ => fail KeyError.Unsupported
+    }
+    if key.public() != public { fail KeyError.Malformed }
+    key
+}
+
+priv fn scalar_into(value: [u8], mut out: [u8]) fails { KeyError } {
+    if value.len > out.len { fail KeyError.Malformed }
+    let from = out.len - value.len
+    for i in 0..value.len { out[from + i] = value[i] }
+}
+
+/// Writes an Ed25519 key as an OpenSSH file without a passphrase. `check` is any random number. Other kinds give `Unsupported`.
+pub fn PrivateKey.to_openssh(k: PrivateKey, check: u32, comment: str) -> str fails { KeyError } {
+    let .Ed25519 { seed } = k else { fail KeyError.Unsupported }
+    let point = std.crypto.ed25519_public(seed)
+    let secret = std.bytes.Bytes.new()
+    secret.push_u32_be(check)
+    secret.push_u32_be(check)
+    put_bytes(mut secret, "ssh-ed25519")
+    put_bytes(mut secret, point)
+    let both = std.bytes.Bytes.new()
+    both.push_bytes(seed)
+    both.push_bytes(point)
+    put_bytes(mut secret, both.view_of())
+    put_bytes(mut secret, comment)
+    let pad: u8 = 1
+    while secret.len() % 8 != 0 {
+        secret.push_byte(pad)
+        pad += 1
+    }
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(KEY_MAGIC)
+    raw.push_byte(0)
+    put_bytes(mut raw, "none")
+    put_bytes(mut raw, "none")
+    put_bytes(mut raw, "")
+    raw.push_u32_be(1)
+    put_bytes(mut raw, k.public().encode())
+    put_bytes(mut raw, secret.view_of())
+    let text = std.enc.base64_str(raw.view_of(), .Standard)
+    let out = "$PEM_BEGIN\n"
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min(at + 70, text.len())
+        out.push(text[at..end])
+        out.push("\n")
+        at = end
+    }
+    out.push("$PEM_END\n")
+    out
+}
