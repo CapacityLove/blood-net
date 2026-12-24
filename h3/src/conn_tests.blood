@@ -333,8 +333,8 @@ test "damaged streams never stop the program, and credit is never more than what
     let good = unhex("01090000d1d7500161c1c4010021036162630005010203040501040000d1d7")
     for round in 0..4000u64 {
         let c = Conn.new(Config { server: true, webtransport: round % 2 == 0 })
-        c.receive(2, unhex("000408014064071008013301").view_of(), false)
-        let came: u64 = 11
+        c.receive(2, unhex("000409014064071008013301").view_of(), false)
+        let came: u64 = 12
         for stream in [0u64, 4, 6, 10, 14] {
             let b = std.bytes.Bytes.new()
             if stream == 6 { b.push_bytes(unhex("023f45c00161c10162").view_of()) } else if stream == 10 { b.push_bytes(unhex("0301").view_of()) } else if stream == 14 { b.push_bytes(unhex("40540061").view_of()) } else { b.push_bytes(good.view_of()) }
@@ -359,6 +359,77 @@ test "damaged streams never stop the program, and credit is never more than what
         while c.next_action() is .Some(a) { if a is .Credit { bytes, .. } { used += bytes } }
         assert used <= came
     }
+}
+
+test "requests that are reset before their fields are whole leave nothing behind" {
+    let c = Conn.new(Config { server: true })
+    c.receive(2, unhex("000400").view_of(), false)
+    for k in 0..300u64 {
+        // Half of a HEADERS frame, or a whole one that waits for the table.
+        c.receive(k * 4, unhex(if k % 2 == 0 { "010a0000d1" } else { "0103020080" }).view_of(), false)
+        c.receive_reset(k * 4, REQUEST_CANCELLED)
+    }
+    assert c.active() == 0 && !c.is_over()
+    while c.next_event() is .Some(e) { assert e is .Settings { .. } }
+    let resets: u64 = 0
+    while c.next_action() is .Some(a) { if a is .Reset { .. } { resets += 1 } }
+    assert resets == 300
+}
+
+test "a WebTransport stream may overtake its session and other requests" {
+    let c = Conn.new(Config { server: true, webtransport: true })
+    c.receive(2, unhex("000409014064071008013301").view_of(), false)
+    c.receive(8, unhex("01").view_of(), false)
+    c.receive(14, unhex("40540068656c6c6f").view_of(), true)
+    c.receive(18, unhex("40540468656c6c6f").view_of(), true)
+    assert c.streams.len() == 4
+    // Request 4 is no session, and what waits for it goes.
+    c.receive(4, unhex("01080000d1d7500161c1").view_of(), true)
+    assert c.streams.len() == 4 && c.index.lookup(18) is .None
+    // Request 0 ends before it begins.
+    c.receive_reset(0, REQUEST_CANCELLED)
+    assert c.streams.len() == 3 && c.index.lookup(14) is .None
+    // Both are known to be gone now.
+    c.receive(22, unhex("40540068656c6c6f").view_of(), true)
+    // One that names itself waits for nothing.
+    c.receive(12, unhex("40410c00").view_of(), false)
+    assert c.index.lookup(12) is .None
+    assert c.index.lookup(22) is .None && c.missing.is_empty() && !c.is_over()
+}
+
+test "everything that is thrown away gives its credit back" {
+    let c = Conn.new(Config { server: true })
+    c.receive(2, unhex("000400").view_of(), false)
+    while c.next_action() is .Some(_) { }
+    c.receive(0, unhex("010a0000d1").view_of(), false)
+    c.receive_reset(0, REQUEST_CANCELLED)
+    c.receive(4, unhex("01080000d1d7500161c1").view_of(), true)
+    // Late bytes, and bytes of a stream of ours that is forgotten.
+    c.receive(4, [1u8; 5], false)
+    c.receive(1, [1u8; 7], false)
+    let used: u64 = 0
+    while c.next_action() is .Some(a) { if a is .Credit { bytes, .. } { used += bytes } }
+    assert used == 5 + 10 + 5 + 7
+}
+
+test "the peer may not stop our critical streams" {
+    for server in [true, false] {
+        for k in 0..3u64 {
+            let c = Conn.new(Config { server })
+            c.receive_stop((if server { 3u64 } else { 2u64 }) + k * 4, 0)
+            assert closed_with(mut c) == CLOSED_CRITICAL_STREAM
+        }
+    }
+}
+
+test "a message can be cancelled after its end was given" {
+    let p = new_pair(false)
+    let id = p.a.request(get_fields("/"), true)?
+    while p.a.next_action() is .Some(_) { }
+    p.a.cancel(id, REQUEST_CANCELLED)
+    let resets: u64 = 0
+    while p.a.next_action() is .Some(a) { if a is .Reset { .. } { resets += 1 } }
+    assert resets == 1 && p.a.active() == 0
 }
 
 /// Numbers at which arithmetic goes wrong.

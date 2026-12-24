@@ -18,7 +18,7 @@ priv struct Net { a: Link, b: Link, now: u64, seed: u64, loss: u64, flying: Vec<
 priv fn addr(port: u16) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost(port) }
 
 /// Two connections; the server's comes from a router with the client's first datagram, and lives on without it.
-priv fn net(config: quic.Config, loss: u64) -> Net fails { Bad } {
+priv fn net(config: quic.Config, loss: u64, webtransport: bool = false) -> Net fails { Bad } {
     let roots = try { vtls.TrustStore.from_pem(ROOT)? } catch { e => fail Bad {} }
     let name = try { vtls.ServerName.parse("localhost")? } catch { vtls.BadServerName { .. } => fail Bad {} }
     let who = try { vtls.ServerIdentity.from_pem(CHAIN, KEY, ["localhost"])? } catch { e => fail Bad {} }
@@ -28,7 +28,7 @@ priv fn net(config: quic.Config, loss: u64) -> Net fails { Bad } {
     let c = vtls.Client.from_config(vtls.ClientConfig { server_name: name, roots, alpn: ["h3"] })
     let conn = quic.Conn.client(c, config, [1; 32], 0, addr(9), 1000, std.time.Timestamp { ns: WALL }) catch { vtls.QuicTlsFailed { .. } => { c.close(); tls.close(); fail Bad {} } }
     c.close()
-    let a = Link.new(move conn, h3.Config { server: false })
+    let a = Link.new(move conn, h3.Config { server: false, webtransport })
     let router = quic.Router.new(config, [2; 32], [9; 32])
     let first = std.bytes.Bytes.new()
     // Large key shares take two datagrams.
@@ -36,7 +36,7 @@ priv fn net(config: quic.Config, loss: u64) -> Net fails { Bad } {
     match move router.route(tls, 0, addr(1), first.view_of(), 1000, std.time.Timestamp { ns: WALL }) {
         .New { conn: up, .. } => {
             tls.close()
-            let b = Link.new(move up, h3.Config { server: true })
+            let b = Link.new(move up, h3.Config { server: true, webtransport })
             b.datagram(0, addr(1), first.view_of(), 1000)
             Net { a, b, now: 1000, seed: 77, loss, flying: [] }
         }
@@ -248,4 +248,50 @@ test "the end of the connection reaches both" {
     let why = n.b.ended() ?? End { app: false, code: 0, reason: "" }
     assert why.app && why.code == h3.NO_ERROR
     n.free()
+}
+
+test "a stream that ends with its session is not taken for a new one" {
+    let n = net(quic.Config {}, 0, true)?
+    let ok = try { n.crossed()?; true } catch { h3.Refused.Malformed | h3.Refused.TooLarge | h3.Refused.Closing | h3.Refused.NotAllowed | h3.Refused.NoStream => false }
+    n.free()
+    assert ok
+}
+
+priv fn Net.crossed(mut n: Net) fails { h3.Refused } {
+    for _ in 0..30u64 { n.step(); while n.a.next_event(n.now) is .Some(_) { }; while n.b.next_event(n.now) is .Some(_) { } }
+    let session = n.a.http.connect_session("a", "/", [])?
+    for _ in 0..30u64 {
+        n.step()
+        while n.a.next_event(n.now) is .Some(_) { }
+        while n.b.next_event(n.now) is .Some(e) { if e is .Headers { stream, .. } { n.b.http.accept_session(stream, [])? } }
+    }
+    let id = n.a.http.open_stream(session, true)?
+    n.a.http.send(id, "hi", false)?
+    let came: u64 = 0
+    for _ in 0..30u64 { n.step(); while n.b.next_event(n.now) is .Some(e) { if e is .Data { bytes, .. } { came += bytes.len() } } }
+    assert came == 2
+    // The close message (code 7), and right after it bytes that look like DATA at the start of a request.
+    let close: [u8; 9] = [0, 7, 0x68, 0x43, 4, 0, 0, 0, 7]
+    assert n.a.quic.write(session, close) == 9
+    assert n.a.quic.write(id, [0u8, 1, 120]) == 3
+    for _ in 0..10u64 { n.step() }
+    let ended = false
+    for _ in 0..30u64 {
+        while n.b.next_event(n.now) is .Some(e) {
+            if e is .SessionEnded { code, .. } { ended = code == 7 }
+            assert !(e is .Closed { .. })
+        }
+        n.step()
+    }
+    assert ended
+}
+
+test "acknowledgements do not pile up for a peer that allows no streams" {
+    let n = net(quic.Config { streams_uni: 0 }, 0)?
+    for _ in 0..20u64 { n.step(); while n.b.next_event(n.now) is .Some(_) { } }
+    let zeros = [0u8; 10000]
+    for _ in 0..40u64 { n.b.write(11, zeros, false) }
+    let over = n.b.http.is_over()
+    n.free()
+    assert over
 }

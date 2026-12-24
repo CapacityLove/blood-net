@@ -11,8 +11,8 @@ pub struct Link {
     priv index: std.Map<u64, u64> = std.Map.new<u64, u64>()
     /// Streams that QUIC did not let us open yet, in order: both ways, one way.
     priv shut: [std.VecDeque<u64>; 2] = [std.VecDeque.new<u64>(), std.VecDeque.new<u64>()]
-    /// Streams with bytes to read.
-    priv ready: Vec<u64> = []
+    /// Streams to read from, in turn.
+    priv ready: std.VecDeque<u64> = std.VecDeque.new<u64>()
     priv buf: std.bytes.Bytes = std.bytes.Bytes.new()
     priv limit: u64
     priv end: Option<End> = .None
@@ -36,7 +36,9 @@ priv struct Lane {
     priv asked: bool = false
     /// Bytes given to HTTP/3 that the application has not taken.
     priv unused: u64 = 0
+    /// QUIC has bytes, and the stream is in the link's list.
     priv ready: bool = false
+    priv queued: bool = false
     priv paused: bool = false
     priv heard: bool = false
     priv said: bool = false
@@ -80,7 +82,14 @@ pub fn Link.waiting(mut l: Link, stream: u64, now: u64) -> u64 {
 pub fn Link.pause(mut l: Link, stream: u64, paused: bool) {
     let i = l.index.lookup(stream) ?? return
     l.lanes[i].paused = paused
-    if !paused && l.lanes[i].ready { l.ready.push(stream) }
+    l.queue(i)
+}
+
+/// Lists the stream for reading, if there is something to read and it may be read.
+priv fn Link.queue(mut l: Link, i: u64) {
+    if !l.lanes[i].ready || l.lanes[i].queued || l.lanes[i].paused || l.lanes[i].heard || l.lanes[i].unused >= l.limit { return }
+    l.lanes[i].queued = true
+    l.ready.push_back(l.lanes[i].id)
 }
 
 /// A datagram came to socket `sock`.
@@ -101,6 +110,7 @@ pub fn Link.next_event(mut l: Link, now: u64) -> Option<h3.Event> {
     loop {
         if l.http.next_event() is .Some(e) { return .Some(e) }
         l.actions(now)
+        // One step at a time: what HTTP/3 makes of it comes before the next stream is read.
         if !l.arrivals() && !l.reading() { return .None }
     }
 }
@@ -120,13 +130,13 @@ priv fn Link.arrivals(mut l: Link) -> bool {
                 let i = l.add(id)
                 l.lanes[i].said = !quic.is_bidi(id)
             }
-            .Readable { id } => if l.index.lookup(id) is .Some(i) && !l.lanes[i].ready {
+            .Readable { id } => if l.index.lookup(id) is .Some(i) {
                 l.lanes[i].ready = true
-                l.ready.push(id)
+                l.queue(i)
             }
             .Writable { id } => l.push(id)
             // It comes after what is left to read of the stream: `reading` must not take the loss for an end.
-            .Reset { id, code } => if l.index.lookup(id) is .Some(i) {
+            .Reset { id, code } => if l.index.lookup(id) is .Some(i) && !l.lanes[i].heard {
                 l.lanes[i].heard = true
                 l.lanes[i].ready = false
                 l.http.receive_reset(id, code)
@@ -148,29 +158,30 @@ priv fn Link.arrivals(mut l: Link) -> bool {
     any
 }
 
-/// Reads from every stream that has something, up to what the application has left untaken.
+/// The most that is read at once: small frames make many events.
+priv const PIECE: u64 = 65536
+
+/// Reads a piece of the next stream that has something, unless the application has left too much untaken.
 priv fn Link.reading(mut l: Link) -> bool {
-    let any = false
-    let ids = std.mem.replace<Vec<u64>>(mut l.ready, [])
-    for id in ids {
+    while l.ready.pop_front() is .Some(id) {
         let i = l.index.lookup(id) ?? continue
-        if !l.lanes[i].ready || l.lanes[i].paused || l.lanes[i].heard { continue }
-        // Taken data brings it back: see `Credit`.
-        if l.lanes[i].unused >= l.limit { continue }
+        l.lanes[i].queued = false
+        // `queue` lists it again when that changes.
+        if !l.lanes[i].ready || l.lanes[i].paused || l.lanes[i].heard || l.lanes[i].unused >= l.limit { continue }
         l.buf.clear()
-        let max = l.limit - l.lanes[i].unused
+        let max = std.num.min(PIECE, l.limit - l.lanes[i].unused)
         let over = l.quic.read(id, max, mut l.buf)
         let n = l.buf.len()
         l.lanes[i].unused += n
         if over { l.lanes[i].heard = true }
         l.lanes[i].ready = !over && n == max
-        if n > 0 || over {
-            any = true
-            l.http.receive(id, l.buf.view_of(), over)
-        }
+        l.queue(i)
+        if n == 0 && !over { continue }
+        l.http.receive(id, l.buf.view_of(), over)
         l.tidy(id)
+        return true
     }
-    any
+    false
 }
 
 /// Does what HTTP/3 asks for.
@@ -185,7 +196,8 @@ priv fn Link.actions(mut l: Link, now: u64) {
                 l.open_more()
             }
             .Write { stream, bytes, fin } => l.write(stream, bytes.view_of(), fin)
-            .Reset { stream, code, keep } => if l.index.lookup(stream) is .Some(i) && !l.lanes[i].said {
+            // Also after the end was given: QUIC may have much left to send.
+            .Reset { stream, code, keep } => if l.index.lookup(stream) is .Some(i) {
                 l.mute(i)
                 if l.lanes[i].open { l.quic.reset(stream, code, keep) } else { l.lanes[i].reset = .Some(code) }
                 l.tidy(stream)
@@ -197,9 +209,8 @@ priv fn Link.actions(mut l: Link, now: u64) {
             }
             .Datagram { bytes } => { let _ = l.quic.send_datagram(bytes.view_of()) }
             .Credit { stream, bytes } => if l.index.lookup(stream) is .Some(i) {
-                let full = l.lanes[i].unused >= l.limit
                 l.lanes[i].unused -= std.num.min(bytes, l.lanes[i].unused)
-                if full && l.lanes[i].ready { l.ready.push(stream) }
+                l.queue(i)
             }
             .Close { code, reason } => l.quic.close(code, reason, now)
         }
@@ -245,14 +256,14 @@ priv fn Link.open_more(mut l: Link) {
     }
 }
 
-priv fn Link.write(mut l: Link, id: u64, bytes: [u8], fin: bool) {
+fn Link.write(mut l: Link, id: u64, bytes: [u8], fin: bool) {
     let i = l.index.lookup(id) ?? return
     if l.lanes[i].said { return }
     if fin { l.lanes[i].fin = true }
     let took: u64 = if l.lanes[i].open && l.lanes[i].out.is_empty() { l.quic.write(id, bytes) } else { 0 }
     if took < bytes.len { l.lanes[i].out.push_bytes(bytes[took..bytes.len]) }
     // Acknowledgements for a peer that takes none of them would pile up on our control and QPACK streams.
-    if l.lanes[i].open && !quic.is_bidi(id) && id / 4 < 3 && l.lanes[i].out.len() > 262144 { l.http.fail_with(h3.EXCESSIVE_LOAD, "the peer does not read its control streams") }
+    if !quic.is_bidi(id) && id / 4 < 3 && l.lanes[i].out.len() > 262144 { l.http.fail_with(h3.EXCESSIVE_LOAD, "the peer does not read its control streams") }
     if l.lanes[i].open && l.lanes[i].out.is_empty() { l.finish(i) }
 }
 

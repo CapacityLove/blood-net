@@ -390,10 +390,13 @@ func datagrams(addr string, links chan *link) error {
 
 func curl() error {
 	addr, _ := serve(false, site())
-	return curlSuite(addr, "h3drive")
+	return curlSuite(addr, "h3drive", true)
 }
 
-func curlSuite(addr, name string) error {
+// curlSuite puts two requests on one connection with reuse. With loss curl 8.14 on OpenSSL 3.5's QUIC cannot do that: on
+// one connection in eight it never sends its control and QPACK streams, to quic-go neither, and then its second request
+// refers to a table that nobody else has.
+func curlSuite(addr, name string, reuse bool) error {
 	f, err := os.CreateTemp("", "h3")
 	check(err)
 	defer os.Remove(f.Name())
@@ -404,7 +407,16 @@ func curlSuite(addr, name string) error {
 		c.Stderr = os.Stderr
 		return c.Output()
 	}
-	b, err := run("https://"+addr+"/big", "https://"+addr+"/big")
+	args := []string{"https://" + addr + "/big", "https://" + addr + "/big"}
+	b, err := []byte(nil), error(nil)
+	if reuse {
+		b, err = run(args...)
+	} else {
+		for _, url := range args {
+			part, e := run(url)
+			b, err = append(b, part...), errors.Join(err, e)
+		}
+	}
 	if err = errors.Join(err, want("curl GET", bytes.Equal(b, append(pattern(big1), pattern(big1)...)), true)); err != nil {
 		return err
 	}
@@ -994,6 +1006,10 @@ func main() {
 	}
 	failed := false
 	for _, t := range append(tests, webTests(dir, os.Args[3])...) {
+		// To look into one of them.
+		if !strings.Contains(t.name, os.Getenv("ONLY")) {
+			continue
+		}
 		done := make(chan error, 1)
 		start := time.Now()
 		go func() { done <- t.run() }()

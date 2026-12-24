@@ -158,12 +158,14 @@ func webTests(dir, peers string) []test {
 		exec.CommandContext(ctx, webBin, "get", url+"/100000000", "slow=1000000", "roots="+rootFile).Run()
 		return nil
 	}
-	curls := func(addr string) error { return curlSuite(addr, "h3web") }
+	curls := func(reuse bool) func(string) error {
+		return func(addr string) error { return curlSuite(addr, "h3web", reuse) }
+	}
 	suite := func(addr string) error { return goSuite(addr, nil) }
 	add("our QUIC: quic-go client, our server", server(nil, suite))
 	add("our QUIC: quic-go client, our server, 5% loss", server(loss, suite))
-	add("our QUIC: curl, our server", server(nil, curls))
-	add("our QUIC: curl, our server, 5% loss", server(loss, curls))
+	add("our QUIC: curl, our server", server(nil, curls(true)))
+	add("our QUIC: curl, our server, 5% loss", server(loss, curls(false)))
 	add("our QUIC: our client, quic-go server", client(nil, echo))
 	add("our QUIC: our client, quic-go server, 5% loss", client(loss, echo))
 	add("our QUIC: our client, a slow reader", func() error {

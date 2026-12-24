@@ -10,7 +10,7 @@ enum Work {
 }
 
 @derive(Copy)
-struct Task { id: u64, work: Work }
+struct Task { id: u64, work: Work, session: bool = false }
 
 struct Guest { number: u64, link: h3link.Link, tasks: Vec<Task>, log: str }
 
@@ -106,8 +106,8 @@ fn Guest.drop_task(mut g: Guest, id: u64) { if g.task(id) is .Some(k) { let _ = 
 fn Guest.handle(mut g: Guest, move e: h3.Event, pattern: Pattern, now: u64) -> u64 {
     match move e {
         .Headers { stream, head, fields } => {
-            if head is .Request { g.route(stream, fields, pattern, now) ?? (); return 1 }
-            if head is .Trailers { g.link.http.trailers(stream, [h3.field("x-echo", h3.find_field(fields, "x-sum") ?? "")]) ?? (); g.drop_task(stream) }
+            if head is .Request { g.route(stream, fields, pattern, now) catch { h3.Refused.Malformed | h3.Refused.TooLarge | h3.Refused.Closing | h3.Refused.NotAllowed | h3.Refused.NoStream => g.link.http.cancel(stream, h3.INTERNAL_ERROR) }; return 1 }
+            if head is .Trailers && g.task(stream) is .Some(k) && g.tasks[k].work is .Echo { g.link.http.trailers(stream, [h3.field("x-echo", h3.find_field(fields, "x-sum") ?? "")]) ?? (); g.drop_task(stream) }
         }
         .Data { stream, bytes } => if g.task(stream) is .Some(k) && g.tasks[k].work is .Echo {
             g.link.http.send(stream, bytes.view_of(), false) ?? ()
@@ -125,14 +125,18 @@ fn Guest.handle(mut g: Guest, move e: h3.Event, pattern: Pattern, now: u64) -> u
             g.link.http.cancel(stream, code)
             g.drop_task(stream)
         }
-        .Stopped { stream, .. } => g.drop_task(stream)
+        // What is left of the request is read and thrown away.
+        .Stopped { stream, .. } => { g.link.pause(stream, false); g.drop_task(stream) }
         .Datagram { stream, bytes } => g.link.http.send_datagram(stream, bytes.view_of()) ?? ()
         .Session { session } => {
             let id = g.link.http.open_stream(session, false) ?? return 0
             g.link.http.send(id, "welcome", true) ?? ()
         }
-        .SessionStream { stream, bidi, .. } => g.tasks.push(Task { id: stream, work: if bidi { .Echo } else { .Listen } })
-        .SessionEnded { code, reason, .. } => g.log = "session ended $code $reason\n"
+        .SessionStream { stream, bidi, .. } => g.tasks.push(Task { id: stream, work: if bidi { .Echo } else { .Listen }, session: true })
+        .SessionEnded { code, reason, .. } => {
+            g.log = "session ended $code $reason\n"
+            g.tasks = [t for t in g.tasks if !t.session]
+        }
         _ => ()
     }
     0

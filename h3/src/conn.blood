@@ -67,6 +67,7 @@ pub enum Event {
     Session { session: u64 }
     /// The peer opened a stream in the session.
     SessionStream { session: u64, stream: u64, bidi: bool }
+    /// The streams of the session are over too, without events of their own.
     SessionEnded { session: u64, code: u64, reason: str }
     /// The transport has sent what was waiting on this stream; see [[Conn.receive_room]].
     Writable { stream: u64 }
@@ -153,6 +154,8 @@ pub struct Conn {
     priv opened: [bool; 3] = [false; 3]
     /// One past the highest request number seen by a server.
     priv top: u64 = 0
+    /// Requests below `top` that have not come yet: from, and one past the last.
+    priv missing: Vec<(u64, u64)> = []
     /// The limit we announced, and the one the peer did.
     priv leaving: Option<u64> = .None
     priv peer_leaving: Option<u64> = .None
@@ -284,14 +287,16 @@ priv fn Conn.add(mut c: Conn, id: u64, kind: Kind) -> u64 {
 /// from outside end with it.
 priv fn Conn.tidy(mut c: Conn, stream: u64) {
     c.done.push(stream)
-    let done = std.mem.replace<Vec<u64>>(mut c.done, [])
-    for id in done {
+    // Forgetting a request can end the streams that wait for it.
+    while c.done.len() > 0 {
+        let id = c.done.pop() ?? break
         let i = c.find(id) ?? continue
         if !c.streams[i].heard || !c.streams[i].said { continue }
         let _ = c.index.remove(id)
         let last = c.streams.len() - 1
         if i < last { c.index.insert(c.streams[last].id, i) }
         let _ = c.streams.swap_remove(i) ?? return
+        if c.cfg.webtransport && id % 4 == 0 { c.drop_session(id) }
     }
 }
 
@@ -303,16 +308,31 @@ priv fn Conn.arrive(mut c: Conn, stream: u64) -> u64 {
     let i = c.add(stream, .Fresh)
     if stream & 2 != 0 {
         c.streams[i].said = true
-    } else if c.cfg.server && stream >= c.top { c.top = stream + 4 }
+    } else if c.cfg.server {
+        if stream >= c.top {
+            if stream > c.top { c.missing.push((c.top, stream)) }
+            c.top = stream + 4
+        } else if c.missing_at(stream) is .Some(k) {
+            let (from, to) = c.missing[k]
+            let _ = c.missing.swap_remove(k) catch { std.NotFound { .. } => return i }
+            if from < stream { c.missing.push((from, stream)) }
+            if stream + 4 < to { c.missing.push((stream + 4, to)) }
+        }
+    }
     i
 }
+
+/// Where `missing` has the request, if it has not come.
+priv fn Conn.missing_at(c: Conn, stream: u64) -> Option<u64> { c.missing.find_index({ m => m.0 <= stream && stream < m.1 }) }
 
 /// Bytes of a stream, in order; `fin` when they are the last.
 pub fn Conn.receive(mut c: Conn, stream: u64, bytes: [u8], fin: bool) {
     if c.over { return }
-    if c.find(stream) is .None && c.ours(stream) { return }
+    if c.find(stream) is .None && c.ours(stream) || c.find(stream) is .Some(k) && c.streams[k].heard {
+        if bytes.len > 0 { c.act(.Credit { stream, bytes: bytes.len }) }
+        return
+    }
     let i = c.find(stream) ?? c.arrive(stream)
-    if c.streams[i].heard { return }
     if fin { c.streams[i].fin = true }
     // The common case, the middle of a body, does not go through the buffer.
     let at: u64 = 0
@@ -497,26 +517,33 @@ pub fn Conn.receive_reset(mut c: Conn, stream: u64, code: u64) {
             if c.streams[i].stage != .Over { c.dec.cancel(stream) }
             if c.streams[i].session {
                 c.end_session(i, 0, "the session's stream was reset")
+            } else if c.cfg.server && c.streams[i].stage == .Head {
+                c.end_unheard(i)
             } else {
                 c.tell(.Reset { stream, code })
                 if c.is_session(i) { c.drop_session(stream) }
             }
         }
         .Wt { .. } => c.tell(.Reset { stream, code: wt_code(code) })
-        // The application never heard of it, so our half ends here as well.
-        .Fresh | .Waiting { .. } => if !c.streams[i].said {
-            c.streams[i].said = true
-            c.act(.Reset { stream, code: REQUEST_CANCELLED, keep: 0 })
-        }
+        .Fresh | .Waiting { .. } => c.end_unheard(i)
         .Skip => ()
     }
+    c.spent(i, c.streams[i].buf.len())
     c.streams[i].buf.clear()
     c.tidy(stream)
+}
+
+/// The application never heard of this stream, so our half ends without it.
+priv fn Conn.end_unheard(mut c: Conn, i: u64) {
+    if c.streams[i].said { return }
+    c.streams[i].said = true
+    c.act(.Reset { stream: c.streams[i].id, code: REQUEST_CANCELLED, keep: 0 })
 }
 
 /// The peer asks us to stop sending. The transport may have reset the stream by itself; another reset does no harm.
 pub fn Conn.receive_stop(mut c: Conn, stream: u64, code: u64) {
     if c.over { return }
+    if stream == c.control || stream == c.control + 4 || stream == c.control + 8 { c.fail_with(CLOSED_CRITICAL_STREAM, "the peer does not want a critical stream"); return }
     let i = c.find(stream) ?? return
     if c.streams[i].said { return }
     c.streams[i].said = true
@@ -744,6 +771,7 @@ priv fn Conn.headers(mut c: Conn, i: u64, move fields: Vec<Field>) {
         c.streams[i].shape = shape
         c.streams[i].stage = .Body
         c.tell(.Headers { stream: id, head: .Request, fields })
+        if c.cfg.webtransport && !shape.webtransport { c.drop_session(id) }
         return
     }
     if shape.status < 200 { c.tell(.Headers { stream: id, head: .Interim, fields }); return }
@@ -825,11 +853,13 @@ pub fn Conn.trailers(mut c: Conn, stream: u64, fields: Vec<Field>) fails { Refus
 }
 
 /// Aborts both halves. The code for a WebTransport stream is the application's and has 32 bits, for others one of
-/// HTTP/3's; larger ones are cut to the largest.
+/// HTTP/3's; larger ones are cut to the largest. What the transport has not sent yet of our half is dropped, even after
+/// its end was given. A stream whose two halves have both ended is out of reach: reset it in the transport.
 pub fn Conn.cancel(mut c: Conn, stream: u64, code: u64) {
     if c.over { return }
     let i = c.find(stream) ?? return
     let wire = if c.streams[i].kind is .Wt { .. } { wt_wire(std.num.min(code, 4294967295)) } else { std.num.min(code, VARINT_MAX) }
+    if c.streams[i].said && (stream & 2 == 0 || c.ours(stream)) { c.act(.Reset { stream, code: wire, keep: c.streams[i].keep }) }
     c.abort(i, wire)
     c.tidy(stream)
 }
@@ -952,11 +982,14 @@ priv fn Conn.begin_session(mut c: Conn, i: u64) {
 /// A stream of the peer names its session.
 priv fn Conn.join_session(mut c: Conn, i: u64, session: u64) {
     if session % 4 != 0 { c.fail_with(ID_ERROR, "a session that is not a request"); return }
+    // This one is no request, so nothing can wait for it.
+    c.drop_session(c.streams[i].id)
+    if session == c.streams[i].id { c.abort(i, WT_SESSION_GONE); return }
     if c.find(session) is .Some(k) {
         if c.streams[k].session { c.admit(i, session); return }
-        let asks = if c.cfg.server { c.streams[k].kind is .Fresh || c.streams[k].stage == .Head || c.wants_session(session) } else { c.streams[k].asked.webtransport && c.streams[k].stage == .Head }
+        let asks = if c.cfg.server { c.streams[k].kind is .Fresh || c.streams[k].kind is .Message && c.streams[k].stage == .Head || c.wants_session(session) } else { c.streams[k].asked.webtransport && c.streams[k].stage == .Head }
         if !asks { c.abort(i, WT_SESSION_GONE); return }
-    } else if !c.cfg.server || session < c.top { c.abort(i, WT_SESSION_GONE); return }
+    } else if !c.cfg.server || session < c.top && c.missing_at(session) is .None { c.abort(i, WT_SESSION_GONE); return }
     let waiting: u64 = 0
     for s in c.streams { if s.kind is .Waiting { .. } { waiting += 1 } }
     if waiting >= WAITING_MAX { c.abort(i, WT_BUFFERED_STREAM_REJECTED); return }
