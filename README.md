@@ -22,7 +22,7 @@ Targets **Blood 0.0.22**. Blood changes quickly; other versions may not compile.
 Package {
     name: "myapp"
     deps: [
-        Dep { name: "quic", source: .Git { url: "https://github.com/CapacityLove/blood-net", tag: "v0.3.0", path: "quic" }, caps: [.Fs] }
+        Dep { name: "quic", source: .Git { url: "https://github.com/CapacityLove/blood-net", tag: "v0.3.1", path: "quic" }, caps: [.Fs] }
         Dep { name: "vtls", source: .Git { url: "https://github.com/CapacityLove/blood-rtc", tag: "v0.2.0", path: "vtls" }, caps: [.Fs] }
     ]
 }

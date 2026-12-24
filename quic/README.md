@@ -76,13 +76,20 @@ A server starts to demand Retry by itself once 1000 handshakes are under way (`R
 
 The unit tests have the examples of RFC 9001, whole connections in memory with loss and damage, two sides that write, read, reset and stop at random without ever upsetting each other, attacks on memory and time, 30000 packets of random frames and 20000 damaged parameter lists.
 
-`target/quicoracle target/quicdrive bench` measures an echo of 200 MiB over loopback, `bench loss` one of 3 MiB with 5% loss and a round trip of 10 ms. On a virtual machine with 8 cores that had other work to do as well, each way, the median of three runs (one with loss):
+`target/quicoracle target/quicdrive bench` measures an echo of one stream of 200 MiB over loopback, with `-loss` in front one of 3 MiB with 5% loss and a round trip of 10 ms. Processor time is that of the whole program, user and system, for a GB sent and received back. The median of three runs on a virtual machine with 8 cores that did nothing else; the first name is the client:
 
-| | loopback | 5% loss |
-|---|---|---|
-| quic-go to quic-go | 199 MB/s | 0.89 MB/s |
-| quic to quic-go | 174 MB/s | 0.74 MB/s |
-| quic-go to quic | 171 MB/s | 0.64 MB/s |
-| quic to quic | 199 MB/s | 0.67 MB/s |
+| | MB/s each way | client, s per GB | server, s per GB | MB/s with 5% loss |
+|---|---|---|---|---|
+| quic-go to quic-go | 326 | 4.17 | 2.62 | 0.85 |
+| quic-go to quic | 290 | 4.40 | 2.04 | 0.67 |
+| quic-go to pkg/quic | 314 | 4.38 | 1.83 | 0.65 |
+| quic to quic-go | 428 | 2.14 | 3.07 | 0.75 |
+| quic to quic | 464 | 1.93 | 1.97 | 0.71 |
+| quic to pkg/quic | 372 | 1.99 | 2.08 | 0.62 |
+| pkg/quic to quic-go | 582 | 1.64 | 2.76 | 0.69 |
+| pkg/quic to quic | 518 | 1.63 | 1.80 | 0.65 |
+| pkg/quic to pkg/quic | 592 | 1.54 | 1.66 | 0.60 |
+
+`pkg/quic` is Blood's own package, a binding to ngtcp2 1.27 and OpenSSL. It is measured by a small program with the arguments of `quicdrive`, given after `bench`; that program needs C libraries and is not in this repository.
 
 Not checked: long-lived connections, thousands of connections at once, real networks, other systems than Linux.

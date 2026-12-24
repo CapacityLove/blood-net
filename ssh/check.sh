@@ -2,6 +2,7 @@
 # The full check: ./check.sh [size of the big file in MB]
 set -eu
 cd "$(dirname "$0")"
+timeout 200 blood pkg fetch
 timeout 200 blood check
 timeout 100 blood lint src demo
 timeout 300 blood test src --release

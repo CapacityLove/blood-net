@@ -34,6 +34,8 @@ var (
 	drive   string
 	peers   = flag.String("ngtcp2", "", "folder with ngtcp2's osslclient and osslserver")
 	only    = flag.String("only", "", "run cases whose name contains this")
+	loss    = flag.Bool("loss", false, "with bench: lose, delay and reorder datagrams")
+	goPort  int // where goServer listens, 0 is anywhere
 	verbose = flag.Bool("v", false, "print results of good cases too")
 	dir     string
 	pool    *x509.CertPool
@@ -153,7 +155,7 @@ func ourClient(port int, args ...string) (string, error) {
 
 // goServer echoes streams and datagrams.
 func goServer(retry bool, conf *quic.Config) (int, func(), error) {
-	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: goPort})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -386,6 +388,13 @@ func has(s string, words ...string) error {
 func main() {
 	flag.Parse()
 	drive = flag.Arg(0)
+	if drive == "side" {
+		if err := goSide(flag.Args()[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	var err error
 	if dir, err = os.MkdirTemp("", "quic"); err != nil {
 		panic(err)
@@ -400,7 +409,11 @@ func main() {
 		os.WriteFile(filepath.Join(dir, "docs", strconv.Itoa(n)), pattern(0, n), 0o600)
 	}
 	if flag.Arg(1) == "bench" {
-		bench()
+		if err = bench(*loss, flag.Arg(2)); err != nil {
+			fmt.Println(err)
+			os.RemoveAll(dir)
+			os.Exit(1)
+		}
 		return
 	}
 	echo := func(l load) []string {

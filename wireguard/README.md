@@ -12,7 +12,7 @@ packets, or bring packets from somewhere else.
 ## Example
 
 ```blood
-Dep { name: "wireguard", source: .Git { url: "https://github.com/CapacityLove/blood-net", tag: "v0.3.0", path: "wireguard" } }
+Dep { name: "wireguard", source: .Git { url: "https://github.com/CapacityLove/blood-net", tag: "v0.3.1", path: "wireguard" } }
 ```
 
 ```blood

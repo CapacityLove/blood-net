@@ -6,6 +6,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 mkdir -p target
+timeout 200 blood pkg fetch
 timeout 200 blood check
 timeout 200 blood lint h3
 timeout 300 blood test h3/src h3/link/src --release
