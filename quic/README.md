@@ -61,6 +61,9 @@ End a connection with `close`, send what `transmit` gives, then `free` it: that 
 - ECN marks are neither set nor reported.
 - Version 1 only.
 - One path at a time: no multipath.
+- Blood 0.0.22 has no batched receive, so every datagram costs a system call.
+
+A server starts to demand Retry by itself once 1000 handshakes are under way (`Router.retry_after`); a handshake has 10 seconds (`Config.handshake_ms`).
 
 ## Checks
 
@@ -71,12 +74,15 @@ End a connection with `close`, send what `transmit` gives, then `free` it: that 
 - the same with 5% of datagrams lost each way, 10% delayed so that they arrive out of order, and 2% repeated;
 - 5% of datagrams with a flipped bit.
 
-The unit tests have the examples of RFC 9001, whole connections in memory with loss and damage, 30000 packets of random frames and 20000 damaged parameter lists.
+The unit tests have the examples of RFC 9001, whole connections in memory with loss and damage, two sides that write, read, reset and stop at random without ever upsetting each other, attacks on memory and time, 30000 packets of random frames and 20000 damaged parameter lists.
 
-`target/quicoracle target/quicdrive bench` measures an echo of 200 MiB over loopback, `bench loss` one of 3 MiB with 5% loss and a round trip of 10 ms. On 8 shared cores, one run, each way:
+`target/quicoracle target/quicdrive bench` measures an echo of 200 MiB over loopback, `bench loss` one of 3 MiB with 5% loss and a round trip of 10 ms. On a virtual machine with 8 cores that had other work to do as well, each way, the median of three runs (one with loss):
 
 | | loopback | 5% loss |
 |---|---|---|
-BENCH
+| quic-go to quic-go | 199 MB/s | 0.89 MB/s |
+| quic to quic-go | 174 MB/s | 0.74 MB/s |
+| quic-go to quic | 171 MB/s | 0.64 MB/s |
+| quic to quic | 199 MB/s | 0.67 MB/s |
 
 Not checked: long-lived connections, thousands of connections at once, real networks, other systems than Linux.

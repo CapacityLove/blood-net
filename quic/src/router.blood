@@ -16,6 +16,8 @@ pub struct Router {
     config: Config
     /// Makes every client prove its address first, at the cost of a round trip.
     pub retry: bool
+    /// With this many handshakes under way, that starts by itself.
+    pub retry_after: u64
     seed: [u8; 32]
     reset_key: [u8; 32]
     token_key: [u8; 32]
@@ -24,8 +26,10 @@ pub struct Router {
     places: Map<u64, u64>
     known: Map<u64, Vec<u64>>
     /// First destination IDs of clients still in the handshake; they choose the length.
-    fresh: Map<Vec<u8>, u64>
-    fresh_of: Map<u64, Vec<u8>>
+    fresh: Map<u64, u64>
+    fresh_of: Map<u64, u64>
+    /// Connections still in the handshake.
+    young: Map<u64, bool>
 }
 
 const TOKEN_LIFE: u64 = 15_000_000_000
@@ -33,8 +37,8 @@ const TOKEN_LIFE: u64 = 15_000_000_000
 /// `seed` must be fresh random bytes. Keep `reset_key` across restarts and old connections are reset at once.
 pub fn Router.new(config: Config, seed: [u8; 32], reset_key: [u8; 32], retry: bool = false) -> Router {
     Router {
-        config, retry, seed, reset_key, token_key: seed32(draw(seed, 1, 32).view_of()), drawn: 16, next: 1,
-        places: Map.new(), known: Map.new(), fresh: Map.new(), fresh_of: Map.new(),
+        config, retry, retry_after: 1000, seed, reset_key, token_key: seed32(draw(seed, 1, 32).view_of()), drawn: 16, next: 1,
+        places: Map.new(), known: Map.new(), fresh: Map.new(), fresh_of: Map.new(), young: Map.new(),
     }
 }
 
@@ -45,6 +49,7 @@ fn Router.draw(mut r: Router, len: u64) -> Vec<u8> {
 
 /// Call after a connection did anything: it learns the connection's new IDs.
 pub fn Router.sync(mut r: Router, number: u64, mut conn: Conn) {
+    if conn.complete && r.young.contains(number) { let _ = r.young.remove(number) }
     let .Some(cids) = conn.cids() else { return }
     let list = [std.bytes.load_u64_be(cid.bytes, 0) for cid in cids]
     if r.known.lookup(number) is .Some(old) { for k in old { if !list.contains(k) { let _ = r.places.remove(k) } } }
@@ -55,6 +60,7 @@ pub fn Router.sync(mut r: Router, number: u64, mut conn: Conn) {
 /// Forgets a connection that is over.
 pub fn Router.forget(mut r: Router, number: u64) {
     if r.known.remove(number) is .Some(old) { for k in old { let _ = r.places.remove(k) } }
+    let _ = r.young.remove(number)
     if r.fresh_of.remove(number) is .Some(f) { let _ = r.fresh.remove(f) }
 }
 
@@ -95,15 +101,19 @@ pub fn Router.route(mut r: Router, tls: vtls.TlsServer, sock: u32, from: std.sys
     let (dl, sl) = (d.to - d.from, s.to - s.from)
     if dl > 20 || sl > 20 { return .Drop }
     if dl == CID_LEN && r.places.lookup(std.bytes.load_u64_be(src, d.from)) is .Some(number) { return .Known { number } }
-    let first = std.slice.to_vec(src[d.from..d.to])
+    // Clients choose these IDs, so they are hashed with a key.
+    let first = std.bytes.load_u64_be(r.token_mac(from, "", Cid.new(src[d.from..d.to])), 0)
     if r.fresh.lookup(first) is .Some(number) { return .Known { number } }
     if (src[0] >> 4) & 3 != 0 || src.len < MIN_DATAGRAM || dl < 8 { return .Drop }
-    let token = try {
+    let (token, body) = try {
         let n = c.num(src)?
         let at = c.take(n)?
-        src[at..at + n]
+        let len = c.num(src)?
+        if len > c.left() { return .Drop }
+        (Range { from: at, to: at + n }, Range { from: c.at, to: c.at + len })
     } catch { Fault { .. } => return .Drop }
-    let dcid = Cid.new(first)
+    let dcid = Cid.new(src[d.from..d.to])
+    let token = src[token.from..token.to]
     let scid = Cid.new(src[s.from..s.to])
     let original = dcid
     let proven = false
@@ -113,11 +123,14 @@ pub fn Router.route(mut r: Router, tls: vtls.TlsServer, sock: u32, from: std.sys
             proven = true
         }
     }
-    if r.retry && !proven { return .Reply { bytes: r.retry_packet(from, dcid, scid, now) } }
+    if (r.retry || r.young.len() >= r.retry_after) && !proven { return .Reply { bytes: r.retry_packet(from, dcid, scid, now) } }
+    // Nothing is kept for a datagram that only looks like a beginning.
+    if !is_initial(dcid, src[0..body.to], body.from) { return .Drop }
     let number = r.next
     r.next += 1
     let conn = Conn.server(tls, r.config, seed32(r.draw(32).view_of()), r.reset_key, sock, from, dcid, original, scid, proven, now, wall)
-    r.fresh_of.insert(number, first.clone())
+    r.fresh_of.insert(number, first)
+    r.young.insert(number, true)
     r.fresh.insert(first, number)
     r.sync(number, mut conn)
     .New { number, conn }
@@ -160,4 +173,21 @@ fn Router.check_token(r: Router, from: std.sys.SocketAddr, token: [u8], fresh: C
     let made = std.bytes.load_u64_be(body, 0)
     if now < made || now - made > TOKEN_LIFE { return .None }
     .Some(Cid.new(body[8..body.len]))
+}
+
+/// Whether the packet opens with the keys that follow from its destination ID.
+fn is_initial(dcid: Cid, src: [u8], at: u64) -> bool {
+    if src.len < at + 20 { return false }
+    let (keys, _) = initial_keys(dcid)
+    let mask = keys.mask.of(src[at + 4..at + 20])
+    let head = std.slice.to_vec(src[0..at + 4])
+    head[0] = head[0] ^ (mask[0] & 0x0f)
+    let n = (head[0] & 3).to_u64() + 1
+    let pn: u64 = 0
+    for k in 0..n {
+        head[at + k] = head[at + k] ^ mask[1 + k]
+        pn = pn << 8 | head[at + k].to_u64()
+    }
+    let plain = std.bytes.Bytes.new()
+    keys.seal.open(pn, head.view_range(0, at + n), src[at + n..src.len], mut plain)
 }
