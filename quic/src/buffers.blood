@@ -1,0 +1,151 @@
+/// The two halves of a byte stream: what waits to be sent or acknowledged, and what arrived out of order.
+namespace quic
+
+/// Bytes from `base` on: sent and not yet acknowledged, or not yet sent.
+struct SendBuf {
+    buf: std.bytes.Bytes
+    /// Where `base` lies in `buf`; the bytes before it are acknowledged.
+    head: u64
+    base: u64
+    /// The first byte never sent.
+    next: u64
+    lost: Vec<Range>
+    acked: Vec<Range>
+    fin: bool
+    fin_sent: bool
+    fin_acked: bool
+}
+
+fn SendBuf.new() -> SendBuf {
+    SendBuf { buf: std.bytes.Bytes.new(), head: 0, base: 0, next: 0, lost: [], acked: [], fin: false, fin_sent: false, fin_acked: false }
+}
+
+fn SendBuf.end(b: SendBuf) -> u64 { b.base + b.buf.len() - b.head }
+
+fn SendBuf.push(mut b: SendBuf, data: [u8]) { b.buf.push_bytes(data) }
+
+/// Whether anything can go out when the peer accepts bytes below `limit`.
+fn SendBuf.pending(b: SendBuf, limit: u64) -> bool {
+    b.lost.len() > 0 || b.next < std.num.min(b.end(), limit) || (b.fin && !b.fin_sent && b.next == b.end())
+}
+
+/// The next piece of at most `room` bytes. Lost bytes go first.
+fn SendBuf.piece(b: SendBuf, limit: u64, room: u64) -> Range {
+    if b.lost.len() > 0 {
+        let r = b.lost[0]
+        return Range { from: r.from, to: std.num.min(r.to, r.from + room) }
+    }
+    let to = std.num.min(std.num.min(b.end(), limit), b.next + room)
+    Range { from: b.next, to: std.num.max(b.next, to) }
+}
+
+fn SendBuf.view(b: SendBuf, r: Range) -> [u8] from { b } requires r.from >= b.base {
+    b.buf.view_range(b.head + r.from - b.base, b.head + r.to - b.base)
+}
+
+/// Marks a piece as sent and says whether it carries the end of the stream.
+fn SendBuf.sent(mut b: SendBuf, r: Range) -> bool {
+    if b.lost.len() > 0 { ranges_sub(mut b.lost, r.from, r.to) } else { b.next = std.num.max(b.next, r.to) }
+    let fin = b.fin && r.to == b.end() && b.next == b.end()
+    if fin { b.fin_sent = true }
+    fin
+}
+
+fn SendBuf.on_ack(mut b: SendBuf, from: u64, to: u64, fin: bool) {
+    if fin { b.fin_acked = true }
+    if from >= to { return }
+    if b.lost.len() > 0 { ranges_sub(mut b.lost, from, to) }
+    if from > b.base { ranges_add(mut b.acked, from, to); return }
+    if to <= b.base { return }
+    let at = to
+    while b.acked.len() > 0 && b.acked[0].from <= at {
+        at = std.num.max(at, b.acked[0].to)
+        let _ = b.acked.try_remove(0)
+    }
+    b.head += at - b.base
+    b.base = at
+    if b.head == b.buf.len() {
+        b.buf.clear()
+        b.head = 0
+    } else if b.head > 65536 && b.head * 2 > b.buf.len() {
+        b.buf.consume(b.head)
+        b.head = 0
+    }
+}
+
+fn SendBuf.on_lost(mut b: SendBuf, from: u64, to: u64, fin: bool) {
+    if fin && !b.fin_acked { b.fin_sent = false }
+    let start = std.num.max(from, b.base)
+    if start >= to { return }
+    ranges_add(mut b.lost, start, to)
+    for r in b.acked { ranges_sub(mut b.lost, r.from, r.to) }
+}
+
+/// Everything, the end included, has arrived at the peer.
+fn SendBuf.done(b: SendBuf) -> bool { b.fin && b.fin_acked && b.base == b.end() }
+
+struct Part { at: u64, data: Vec<u8> }
+
+struct RecvBuf {
+    /// Received in order and not read yet: from `head` in `buf`.
+    buf: std.bytes.Bytes
+    head: u64
+    /// The offset after the last byte received in order.
+    top: u64
+    /// Later pieces, ascending.
+    parts: Vec<Part>
+    /// The highest offset seen, which flow control counts.
+    highest: u64
+    total: Option<u64>
+}
+
+fn RecvBuf.new() -> RecvBuf { RecvBuf { buf: std.bytes.Bytes.new(), head: 0, top: 0, parts: [], highest: 0, total: .None } }
+
+const MAX_PARTS: u64 = 8192
+
+fn RecvBuf.take(mut b: RecvBuf, at: u64, data: [u8]) fails { Fault } {
+    let end = at + data.len
+    if end > b.highest { b.highest = end }
+    if end <= b.top { return }
+    if at > b.top {
+        let i = b.parts.len()
+        while i > 0 && b.parts[i - 1].at > at { i -= 1 }
+        if i > 0 && b.parts[i - 1].at + b.parts[i - 1].data.len() >= end { return }
+        if b.parts.len() >= MAX_PARTS { fail Fault { code: INTERNAL_ERROR, why: "too many gaps in a stream" } }
+        b.parts.insert(i, Part { at, data: std.slice.to_vec(data) }) ?? ()
+        return
+    }
+    b.buf.push_bytes(data[b.top - at..data.len])
+    b.top = end
+    let n: u64 = 0
+    while n < b.parts.len() && b.parts[n].at <= b.top {
+        let stop = b.parts[n].at + b.parts[n].data.len()
+        if stop > b.top {
+            let skip = b.top - b.parts[n].at
+            b.buf.push_bytes(b.parts[n].data.view_range(skip, b.parts[n].data.len()))
+            b.top = stop
+        }
+        n += 1
+    }
+    if n > 0 { b.parts.drop_front(n) }
+}
+
+fn RecvBuf.ready(b: RecvBuf) -> u64 { b.buf.len() - b.head }
+
+/// Moves up to `max` bytes to `out`.
+fn RecvBuf.read(mut b: RecvBuf, max: u64, mut out: std.bytes.Bytes) -> u64 {
+    let n = std.num.min(max, b.ready())
+    out.push_bytes(b.buf.view_range(b.head, b.head + n))
+    b.head += n
+    if b.head == b.buf.len() {
+        b.buf.clear()
+        b.head = 0
+    } else if b.head > 65536 && b.head * 2 > b.buf.len() {
+        b.buf.consume(b.head)
+        b.head = 0
+    }
+    n
+}
+
+/// Whether the whole stream has been received and read.
+fn RecvBuf.done(b: RecvBuf) -> bool { if b.total is .Some(t) { b.top == t && b.ready() == 0 } else { false } }

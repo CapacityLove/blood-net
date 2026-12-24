@@ -1,0 +1,149 @@
+namespace quicdrive
+
+/// A stream being answered: `left` bytes of a page, or an echo.
+struct Task { id: u64, wait: std.bytes.Bytes, at: u64, ended: bool, page: Option<u64>, sent: u64, line: std.bytes.Bytes }
+
+struct Guest { number: u64, conn: quic.Conn, tasks: Vec<Task>, hq: bool, seen: u64 }
+
+struct Server { router: quic.Router, tls: vtls.TlsServer, guests: Vec<Guest>, pattern: Pattern, turn: bool, turns: u64, undecryptable: u64, moves: u64, served: u64 }
+
+fn server(args: Vec<str>) -> str needs { std.sys.Host } {
+    if args.len() < 4 { return "usage" }
+    let chain = std.sys.Fs.read(args[2]) ?? []
+    let private = std.sys.Fs.read(args[3]) ?? []
+    let who = try { vtls.ServerIdentity.from_pem(chain.view_of(), private.view_of(), ["localhost"])? } catch { e => return "identity $e" }
+    let ids = Vec.new_linear<vtls.ServerIdentity>()
+    ids.push_linear(move who)
+    let tls = try { vtls.TlsServer.from_config(vtls.ServerConfig { identities: ids, alpn: [option(args, "alpn") ?? "echo"] })? } catch { e => return "config $e" }
+    let config = quic.Config { max_mtu: number(args, "mtu", 1452), idle_ms: 10000 }
+    let s = Server {
+        router: quic.Router.new(config, random32(), random32(), number(args, "retry", 0) == 1), tls, guests: Vec.new_linear<Guest>(),
+        pattern: Pattern.new(), turn: number(args, "turn", 0) == 1, turns: 0, undecryptable: 0, moves: 0, served: 0,
+    }
+    let why = try { s.go((std.num.parse_u64(args[1]) ?? 0).to_u16(), number(args, "seconds", 60) * 1_000_000_000, number(args, "guests", std.u64.MAX))?; "ok" } catch { std.sys.IoError { .. } => "network error" }
+    let Server { tls: old, guests, served, turns, undecryptable, moves, .. } = move s
+    Vec.drain_with<Guest>(move guests) { move g => { let Guest { conn, .. } = g; conn.free() } }
+    old.close()
+    "$why served $served turns $turns moves $moves undecryptable $undecryptable"
+}
+
+fn Server.go(mut s: Server, port: u16, life: u64, last: u64) needs { std.sys.Host } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let fd = open_socket(port)?
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) ?? ()
+    std.sys.Stdio.write_out("ready\n") ?? ()
+    let start = std.sys.Clock.now()
+    let b = std.bytes.Bytes.with_capacity(65536)
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let ready: Vec<std.sys.PollEvent> = []
+    while std.sys.Clock.now() - start < life && (s.served < last || s.guests.len() > 0) {
+        let now = std.sys.Clock.now()
+        let at = now + 100_000_000
+        for i in 0..s.guests.len() { at = std.num.min(at, s.guests[i].conn.wake_at()) }
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut poller, mut ready, .Some(at - std.num.min(at, now))) ?? 0
+        if ready.len() > 0 {
+            for _ in 0..64 {
+                b.clear()
+                let info = std.sys.Net.recv_from(fd, mut b, 65535) catch { std.sys.IoError { .. } => break }
+                s.take(fd, info.addr, b.view_of())
+            }
+        }
+        let i: u64 = 0
+        while i < s.guests.len() {
+            let late = std.sys.Clock.now()
+            if late >= s.guests[i].conn.wake_at() { s.guests[i].conn.wake(late) }
+            s.serve(i)
+            loop {
+                out.clear()
+                let .Some(t) = s.guests[i].conn.transmit(std.sys.Clock.now(), mut out, 16) else { break }
+                put(fd, t, out.view_of())
+            }
+            s.router.sync(s.guests[i].number, mut s.guests[i].conn)
+            if s.guests[i].conn.is_over() {
+                let g = s.guests.swap_remove(i) catch { std.NotFound { .. } => break }
+                let Guest { number: n, conn, .. } = g
+                s.router.forget(n)
+                s.turns += conn.stats().key_updates
+                s.undecryptable += conn.stats().undecryptable
+                conn.free()
+            } else { i += 1 }
+        }
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn Server.take(mut s: Server, fd: std.os.Fd, from: std.sys.SocketAddr, bytes: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match s.router.route(s.tls, 0, from, bytes, now, std.sys.Clock.wall()) {
+        .Known { number: n } => for i in 0..s.guests.len() {
+            if s.guests[i].number == n { s.guests[i].conn.datagram(0, from, bytes, now); break }
+        }
+        .New { number: n, conn } => {
+            conn.datagram(0, from, bytes, now)
+            s.guests.push(Guest { number: n, conn, tasks: [], hq: false, seen: 0 })
+            s.served += 1
+        }
+        .Reply { bytes: answer } => { let _ = std.sys.Net.send_to(fd, from, answer) ?? 0 }
+        .Drop => ()
+    }
+}
+
+fn Server.serve(mut s: Server, i: u64) needs { std.sys.Clock } {
+    while s.guests[i].conn.poll() is .Some(e) {
+        match e {
+            .Connected => s.guests[i].hq = if s.guests[i].conn.alpn() is .Some(a) { a == "hq-interop" } else { false }
+            .Opened { id } => s.guests[i].tasks.push(Task { id, wait: std.bytes.Bytes.new(), at: 0, ended: false, page: .None, sent: 0, line: std.bytes.Bytes.new() })
+            .Moved { .. } => s.moves += 1
+            .Datagram { bytes } => { let _ = s.guests[i].conn.send_datagram(bytes) }
+            _ => ()
+        }
+    }
+    let k: u64 = 0
+    while k < s.guests[i].tasks.len() {
+        let id = s.guests[i].tasks[k].id
+        if s.guests[i].hq {
+            if !s.guests[i].tasks[k].ended {
+                s.guests[i].tasks[k].ended = s.guests[i].conn.read(id, 4096, mut s.guests[i].tasks[k].line)
+                if s.guests[i].tasks[k].ended {
+                    let line = std.text.from_utf8_lossy(std.slice.to_vec(s.guests[i].tasks[k].line.view_of()))
+                    let n: u64 = 0
+                    for x: u32 in line.chars() { if x >= 48 && x <= 57 { n = n * 10 + (x - 48).to_u64() } }
+                    s.guests[i].tasks[k].page = .Some(n)
+                }
+            }
+            if s.guests[i].tasks[k].page is .Some(n) {
+                loop {
+                    let at = s.guests[i].tasks[k].sent
+                    if at == n { s.guests[i].conn.finish(id); s.guests[i].tasks[k].at = std.u64.MAX; break }
+                    let want = std.num.min(n - at, PIECE)
+                    let took = s.guests[i].conn.write(id, s.pattern.at(at, want))
+                    s.guests[i].tasks[k].sent += took
+                    if took < want { break }
+                }
+            }
+        } else {
+            loop {
+                if s.guests[i].tasks[k].wait.is_empty() && !s.guests[i].tasks[k].ended {
+                    s.guests[i].tasks[k].ended = s.guests[i].conn.read(id, PIECE, mut s.guests[i].tasks[k].wait)
+                }
+                let n = s.guests[i].tasks[k].wait.len()
+                s.guests[i].seen += n
+                if n > 0 {
+                    let took = if quic.is_bidi(id) { s.guests[i].conn.write(id, s.guests[i].tasks[k].wait.view_of()) } else { n }
+                    s.guests[i].tasks[k].wait.consume(took)
+                    if took < n { break }
+                }
+                if s.guests[i].tasks[k].ended {
+                    if quic.is_bidi(id) { s.guests[i].conn.finish(id) }
+                    s.guests[i].tasks[k].at = std.u64.MAX
+                    break
+                }
+                if n == 0 { break }
+            }
+        }
+        if s.guests[i].tasks[k].at == std.u64.MAX { let _ = s.guests[i].tasks.swap_remove(k) catch { std.NotFound { .. } => return } } else { k += 1 }
+    }
+    if s.turn && s.guests[i].seen > 100000 { if s.guests[i].conn.update_keys(std.sys.Clock.now()) { s.guests[i].seen = 0 } }
+}

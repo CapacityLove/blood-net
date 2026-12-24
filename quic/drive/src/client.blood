@@ -1,0 +1,189 @@
+namespace quicdrive
+
+@derive(Copy)
+struct Lane { id: u64, wrote: u64, read: u64, size: u64, uni: bool, over: bool, text: bool }
+
+struct Client {
+    conn: quic.Conn
+    socks: Vec<std.os.Fd>
+    poller: std.sys.Poller
+    lanes: Vec<Lane>
+    pattern: Pattern
+    wrong: str
+    back: u64
+    moved: bool
+    closed: str
+    pages: str
+}
+
+fn client(args: Vec<str>) -> str needs { std.sys.Host } {
+    let pem = std.sys.Fs.read(args[2]) ?? []
+    let roots = try { vtls.TrustStore.from_pem(pem.view_of())? } catch { e => return "bad root: $e" }
+    let name = try { vtls.ServerName.parse("localhost")? } catch { vtls.BadServerName { .. } => return "bad name" }
+    let suite_groups: Vec<vtls.Group> = if number(args, "small", 0) == 1 { [.X25519] } else { [] }
+    let tls = vtls.Client.from_config(vtls.ClientConfig { server_name: name, roots, alpn: [option(args, "alpn") ?? "echo"], groups: suite_groups })
+    let why = ""
+    for _ in 0..number(args, "repeat", 1) {
+        why = try { client_run(tls, args)? } catch {
+            std.sys.IoError { .. } => "network error"
+            vtls.QuicTlsFailed { .. } => "TLS cannot start"
+        }
+        if !why.starts_with("ok") { break }
+    }
+    tls.close()
+    why
+}
+
+fn client_run(tls: vtls.Client, args: Vec<str>) -> str needs { std.sys.Host } fails { std.sys.IoError, vtls.QuicTlsFailed } {
+    let config = quic.Config { max_mtu: number(args, "mtu", 1452), idle_ms: number(args, "idle", 10000) }
+    let poller = std.sys.Poll.open()?
+    let start = std.sys.Clock.now()
+    let to = std.sys.SocketAddr.localhost((std.num.parse_u64(args[1]) ?? 0).to_u16())
+    let conn = quic.Conn.client(tls, config, random32(), 0, to, start, std.sys.Clock.wall())?
+    let c = Client {
+        conn, socks: Vec.new_linear<std.os.Fd>(), poller,
+        lanes: [], pattern: Pattern.new(), wrong: "", back: 0, moved: false, closed: "", pages: "",
+    }
+    let outcome = try { c.go(args, start)?; "" } catch { std.sys.IoError { .. } => "network error" }
+    let took = (std.sys.Clock.now() - start) / 1_000_000
+    let s = c.conn.stats()
+    let done = [if l.over { 1u64 } else { 0u64 } for l in c.lanes].fold(0u64) { a, b => a + b }
+    let result = "streams $done/${c.lanes.len()} datagrams ${c.back} moved ${c.moved} turns ${s.key_updates} sent ${s.sent} received ${s.received} undecryptable ${s.undecryptable} lost ${s.lost} late ${s.spurious} mtu ${s.mtu} ms $took closed '${c.closed}'${c.pages}"
+    let good = outcome == "" && c.wrong == "" && c.closed == "" && c.pages == "" && c.lanes.len() > 0 && done == c.lanes.len()
+    let Client { conn: over, socks, poller, wrong, .. } = move c
+    over.free()
+    Vec.drain_with<std.os.Fd>(move socks) { move fd => std.sys.Net.close_quiet(move fd) }
+    std.sys.Poll.close(mut poller) ?? ()
+    if good { "ok $result" } else { "$outcome $wrong $result" }
+}
+
+fn Client.add_socket(mut c: Client) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = open_socket(0)?
+    std.sys.Poll.register_fd(mut c.poller, fd.borrow(), std.sys.Token { raw: c.socks.len() }, std.sys.Interest.of(.Readable)) catch { std.sys.IoError { .. } => c.wrong = "no poller" }
+    c.socks.push(move fd)
+}
+
+fn Client.flush(mut c: Client, mut out: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        out.clear()
+        let .Some(t) = c.conn.transmit(std.sys.Clock.now(), mut out, 16) else { return }
+        put(c.socks[t.sock.to_u64()], t, out.view_of())
+    }
+}
+
+fn Client.go(mut c: Client, args: Vec<str>, start: u64) needs { std.sys.Host } fails { std.sys.IoError } {
+    c.add_socket()?
+    let streams = number(args, "streams", 0)
+    let uni = number(args, "uni", 0)
+    let size = number(args, "size", 1000)
+    let grams = number(args, "datagrams", 0)
+    let gets = if option(args, "get") is .Some(g) { g.split(",") } else { [] }
+    let total = streams + uni + gets.len()
+    let limit = number(args, "seconds", 30) * 1_000_000_000
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let b = std.bytes.Bytes.with_capacity(65536)
+    let ready: Vec<std.sys.PollEvent> = []
+    let grams_sent: u64 = 0
+    let turned = false
+    let asked = false
+    let connected = false
+    loop {
+        let now = std.sys.Clock.now()
+        if now - start > limit { c.wrong = "too slow"; break }
+        while c.conn.poll() is .Some(e) {
+            match e {
+                .Connected => connected = true
+                .Readable { id } => c.take(id)
+                .Datagram { bytes } => {
+                    if bytes.len() == 0 || !c.pattern.is(0, bytes) { c.wrong = "a datagram differs" }
+                    c.back += 1
+                }
+                .Moved { .. } => c.moved = true
+                .Reset { id, code } => {
+                    for i in 0..c.lanes.len() { if c.lanes[i].id == id { c.lanes[i].over = true } }
+                    c.pages = "${c.pages} reset $code"
+                }
+                .Closed { app, code, reason } => c.closed = "$app $code $reason"
+                _ => ()
+            }
+        }
+        if c.closed != "" { break }
+        if connected {
+            while c.lanes.len() < total {
+                let i = c.lanes.len()
+                let one_way = i >= streams && i < streams + uni
+                let .Some(id) = c.conn.open(!one_way) else { break }
+                if i >= streams + uni {
+                    let path = gets[i - streams - uni]
+                    let _ = c.conn.write(id, "GET $path\r\n")
+                    c.conn.finish(id)
+                    let want = if path.len() > 1 { std.num.parse_u64(path[1..path.len()]) ?? 0 } else { 0 }
+                    c.lanes.push(Lane { id, wrote: want, read: 0, size: want, uni: false, over: false, text: true })
+                } else {
+                    c.lanes.push(Lane { id, wrote: 0, read: 0, size, uni: one_way, over: false, text: false })
+                }
+            }
+            let done = c.lanes.len() == total
+            let half = false
+            for i in 0..c.lanes.len() {
+                c.feed(i)
+                if !c.lanes[i].over { done = false }
+                if c.lanes[i].read * 2 >= c.lanes[i].size { half = true }
+            }
+            let most = c.conn.max_datagram()
+            while grams_sent < grams && most > 0 {
+                if !c.conn.send_datagram(c.pattern.at(0, 1 + grams_sent * 37 % most)) { break }
+                grams_sent += 1
+            }
+            if !turned && half && number(args, "turn", 0) == 1 { turned = c.conn.update_keys(now) }
+            if !asked && half && number(args, "migrate", 0) == 1 {
+                if c.socks.len() == 1 { c.add_socket()? }
+                asked = c.conn.migrate(1, now)
+            }
+            let waits = (number(args, "migrate", 0) == 1 && !c.moved) || (number(args, "turn", 0) == 1 && !turned)
+            if done && !waits && (grams_sent == grams && c.back * 100 >= grams * number(args, "least", 90)) { break }
+        }
+        c.flush(mut out)
+        let after = std.sys.Clock.now()
+        let at = c.conn.wake_at()
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut c.poller, mut ready, .Some(std.num.min(at - std.num.min(at, after), 100_000_000)))?
+        for ev in ready {
+            let i = ev.token.raw
+            for _ in 0..64 {
+                b.clear()
+                let info = std.sys.Net.recv_from(c.socks[i], mut b, 65535) catch { std.sys.IoError { .. } => break }
+                c.conn.datagram(i.to_u32(), info.addr, b.view_of(), std.sys.Clock.now())
+            }
+        }
+        let late = std.sys.Clock.now()
+        if late >= c.conn.wake_at() { c.conn.wake(late) }
+    }
+    c.conn.close(0, "bye", std.sys.Clock.now())
+    c.flush(mut out)
+}
+
+fn Client.feed(mut c: Client, i: u64) {
+    let l = c.lanes[i]
+    if l.wrote >= l.size { if l.size == 0 && !l.text && !l.over { c.conn.finish(l.id) }; return }
+    while c.lanes[i].wrote < l.size {
+        let n = std.num.min(l.size - c.lanes[i].wrote, PIECE)
+        let took = c.conn.write(l.id, c.pattern.at(c.lanes[i].wrote, n))
+        c.lanes[i].wrote += took
+        if took < n { return }
+    }
+    c.conn.finish(l.id)
+    if l.uni { c.lanes[i].over = true }
+}
+
+fn Client.take(mut c: Client, id: u64) {
+    let .Some(i) = c.lanes.find_index({ l => l.id == id }) else { return }
+    let b = std.bytes.Bytes.new()
+    let over = c.conn.read(id, std.u64.MAX, mut b)
+    if !c.pattern.is(c.lanes[i].read, b.view_of()) { c.wrong = "stream $id differs" }
+    c.lanes[i].read += b.len()
+    if over {
+        if c.lanes[i].read != c.lanes[i].size { c.wrong = "stream $id has ${c.lanes[i].read} bytes" }
+        c.lanes[i].over = true
+    }
+}

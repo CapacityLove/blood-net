@@ -1,0 +1,64 @@
+/// quicdrive client PORT ROOT_PEM [key=value ...]   echoes streams and datagrams and compares; prints one line of results
+///     streams=N size=BYTES uni=N datagrams=N alpn=NAME get=PATH,PATH migrate=1 turn=1 mtu=N repeat=N reset=1
+/// quicdrive server PORT CERT KEY [retry=1 alpn=NAME turn=1 seconds=N guests=N]   echoes; answers `GET /N` with N bytes for hq-interop
+namespace quicdrive
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 3 { std.sys.Stdio.eprintln("usage: see main.blood"); return 2 }
+    let why = if args[0] == "client" { client(args) } else { server(args) }
+    std.sys.Stdio.write_out("$why\n") ?? ()
+    if why.starts_with("ok") { 0 } else { 1 }
+}
+
+fn option(args: Vec<str>, key: str) -> Option<str> {
+    for a in args { if a.starts_with("$key=") { return .Some(a[key.len() + 1..a.len()].clone()) } }
+    .None
+}
+
+fn number(args: Vec<str>, key: str, usual: u64) -> u64 { if option(args, key) is .Some(v) { std.num.parse_u64(v) ?? usual } else { usual } }
+
+fn random32() -> [u8; 32] needs { std.sys.Random } {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, std.sys.Random.bytes(32) ?? [])
+    out
+}
+
+/// Every stream carries the same endless pattern; a byte depends on its offset only.
+struct Pattern { bytes: Vec<u8> }
+
+const PERIOD: u64 = 251
+const PIECE: u64 = 65536
+
+fn Pattern.new() -> Pattern { Pattern { bytes: [(i % PERIOD).to_u8() for i in 0u64..PERIOD + PIECE] } }
+
+fn Pattern.at(p: Pattern, offset: u64, n: u64) -> [u8] from { p } requires n <= 65536 {
+    let s = offset % PERIOD
+    p.bytes.view_range(s, s + n)
+}
+
+fn Pattern.is(p: Pattern, offset: u64, data: [u8]) -> bool {
+    let at: u64 = 0
+    while at < data.len {
+        let n = std.num.min(data.len - at, PIECE)
+        if !std.bytes.eq(p.at(offset + at, n), data[at..at + n]) { return false }
+        at += n
+    }
+    true
+}
+
+fn open_socket(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(port))?
+    std.sys.Net.set_nonblocking(fd, true) ?? ()
+    fd
+}
+
+/// Sends a batch; a full socket buffer counts as loss, which QUIC repairs.
+fn put(fd: std.os.Fd, t: quic.Transmit, bytes: [u8]) needs { std.sys.Net } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let end = std.num.min(bytes.len, at + t.size)
+        let _ = std.sys.Net.send_to(fd, t.to, bytes[at..end]) ?? 0
+        at = end
+    }
+}

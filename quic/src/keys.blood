@@ -1,0 +1,123 @@
+/// Packet protection (RFC 9001, 5) and key update (6).
+namespace quic
+
+const INITIAL_SALT: [u8; 20] = [0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a]
+const RETRY_KEY: [u8; 16] = [0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e]
+const RETRY_NONCE: [u8; 12] = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb]
+
+/// The AEAD of one direction and one key phase.
+struct Seal { chacha: bool, aes: std.crypto.AesGcmKey, key: [u8; 32], iv: [u8; 12] }
+
+/// Header protection of one direction; it outlives key updates.
+struct Mask { chacha: bool, key: [u8; 32], planes: CtrPlanes }
+
+/// One direction of one level.
+struct Keys { suite: vtls.CipherSuite, secret: [u8; 48], seal: Seal, mask: Mask }
+
+fn quic_seal(suite: vtls.CipherSuite, secret: [u8]) -> Seal {
+    let hash = suite.hash()
+    let chacha = suite == vtls.CipherSuite.ChaCha20Poly1305Sha256
+    let s = Seal { chacha, aes: std.crypto.Wipe.wipe_blank(), key: [0; 32], iv: [0; 12] }
+    let n = suite.aead().key_len()
+    vtls.quic_expand(hash, secret, "quic key", mut s.key[0..n])
+    vtls.quic_expand(hash, secret, "quic iv", mut s.iv)
+    if !chacha { s.aes.init_in_place(s.key[0..n]) ?? () }
+    s
+}
+
+fn Keys.new(suite: vtls.CipherSuite, secret: [u8; 48]) -> Keys {
+    let hash = suite.hash()
+    let n = suite.aead().key_len()
+    let hp: [u8; 32] = [0; 32]
+    vtls.quic_expand(hash, secret[0..hash.len()], "quic hp", mut hp[0..n])
+    let chacha = suite == vtls.CipherSuite.ChaCha20Poly1305Sha256
+    let planes = CtrPlanes { keys: [std.simd.u8x32.splat(0); 120], last: 0 }
+    if !chacha { ctr_planes(ctr_key(hp[0..n]), mut planes) }
+    Keys { suite, secret, seal: quic_seal(suite, secret[0..hash.len()]), mask: Mask { chacha, key: hp, planes } }
+}
+
+/// The secret after a key update.
+fn next_secret(suite: vtls.CipherSuite, secret: [u8; 48]) -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    let n = suite.hash().len()
+    vtls.quic_expand(suite.hash(), secret[0..n], "quic ku", mut out[0..n])
+    out
+}
+
+/// The keys of Initial packets: client's, then server's.
+fn initial_keys(dcid: Cid) -> (Keys, Keys) {
+    let prk: [u8; 32] = [0; 32]
+    vtls.hkdf_extract(vtls.HashAlg.Sha256, INITIAL_SALT, dcid.bytes[0..dcid.size()], mut prk)
+    let client: [u8; 48] = [0; 48]
+    let server: [u8; 48] = [0; 48]
+    vtls.quic_expand(vtls.HashAlg.Sha256, prk, "client in", mut client[0..32])
+    vtls.quic_expand(vtls.HashAlg.Sha256, prk, "server in", mut server[0..32])
+    (Keys.new(.Aes128GcmSha256, client), Keys.new(.Aes128GcmSha256, server))
+}
+
+@inline
+fn quic_nonce(iv: [u8; 12], pn: u64) -> [u8; 12] {
+    let n = iv
+    std.bytes.store_u64_be_slice(mut n, 4, std.bytes.load_u64_be(iv, 4) ^ pn)
+    n
+}
+
+fn Seal.close(s: Seal, pn: u64, head: [u8], plain: [u8], mut out: std.bytes.Bytes) {
+    let nonce = quic_nonce(s.iv, pn)
+    // A packet is far below the length limits of both ciphers, the only failures.
+    if s.chacha {
+        std.crypto.chacha20_poly1305_seal(s.key, nonce, head, plain, mut out) ?? ()
+    } else {
+        s.aes.seal(nonce, head, plain, mut out) ?? ()
+    }
+}
+
+/// Appends the plaintext, or answers false and leaves `out` alone.
+fn Seal.open(s: Seal, pn: u64, head: [u8], sealed: [u8], mut out: std.bytes.Bytes) -> bool {
+    let nonce = quic_nonce(s.iv, pn)
+    if s.chacha {
+        return try { std.crypto.chacha20_poly1305_open(s.key, nonce, head, sealed, mut out)?; true } catch { std.crypto.AeadOpenError.BadTag | std.crypto.AeadOpenError.InputTooLong => false }
+    }
+    try { s.aes.open(nonce, head, sealed, mut out)?; true } catch { std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => false }
+}
+
+/// The five mask bytes for a 16-byte sample.
+fn Mask.of(m: Mask, sample: [u8]) -> [u8; 5] requires sample.len == 16 {
+    let out: [u8; 5] = [0; 5]
+    if m.chacha {
+        let nonce: [u8; 12] = [0; 12]
+        for i in 0u64..12 { nonce[i] = sample[4 + i] }
+        let block: [u8; 64] = [0; 64]
+        std.crypto.chacha20_block(m.key, std.bytes.load_u32_le(sample, 0), nonce, mut block)
+        for i in 0u64..5 { out[i] = block[i] }
+        return out
+    }
+    let batch: [u8; 256] = [0; 256]
+    for i in 0u64..16 { batch[i] = sample[i] }
+    aes_encrypt16(m.planes, mut batch)
+    for i in 0u64..5 { out[i] = batch[i] }
+    out
+}
+
+/// The integrity tag of a Retry packet (RFC 9001, 5.8).
+fn retry_tag(original: Cid, packet: [u8]) -> Vec<u8> {
+    let aad = std.bytes.Bytes.new()
+    aad.push_byte(original.len)
+    original.push(mut aad)
+    aad.push_bytes(packet)
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(RETRY_KEY, RETRY_NONCE, aad.view_of(), "", mut out) ?? ()
+    out.into_vec()
+}
+
+fn Seal.wipe(mut s: Seal) {
+    s.aes.wipe()
+    std.mem.volatile_zero(mut s.key)
+    std.mem.volatile_zero(mut s.iv)
+}
+
+fn Keys.wipe(mut k: Keys) {
+    k.seal.wipe()
+    std.mem.volatile_zero(mut k.secret)
+    std.mem.volatile_zero(mut k.mask.key)
+}

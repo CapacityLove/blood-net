@@ -1,0 +1,10 @@
+/// The test program for `quic`: an echo and HTTP/0.9 client and server over UDP.
+Package {
+    name: "quicdrive"
+    src: "src"
+    entry: "quicdrive.main"
+    deps: [
+        Dep { name: "quic", caps: [.Fs] }
+        Dep { name: "vtls", source: .Git { url: "https://github.com/CapacityLove/blood-rtc", tag: "v0.2.0", path: "vtls" }, caps: [.Fs] }
+    ]
+}
